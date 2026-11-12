@@ -1,0 +1,4 @@
+无法生成至 C:\Users\HP\Desktop\ABC\R2\LGRobotSystem\cmake-build-debug-mingw
+它已用于项目 E:\rm\LGRobotSystem
+
+请手动删除或选择其他生成目录

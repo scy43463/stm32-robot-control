@@ -1,0 +1,199 @@
+/* ============================================================================
+ * stair_motor.h — 腿部 LZ(灵足 rs-05)上层 + 绝对位置环
+ *
+ * 【定位】App 层;把 4 台 LZ 电机(1 台腿 1 个关节)封装成"绝对角接口":
+ *   上电姿态 = 0 点(腿收回),之后所有目标/反馈都按"上电 0 点起算"的 rad 表达。
+ *   位置环用电机内置的 MIT 运控帧(Pos + Kp + Kd),App 只负责下发与判到位。
+ *
+ * 【量程】rs-05 编码量程 ±12.57 rad(±4π);本模块软限位 ±7.2 rad
+ *   (规格最大目标 7.083186 rad,留 0.117 rad 余量)。
+ *
+ * 【为什么要有这个文件】目标工程原本没有 LZ 的 App 层(motor_task 只接 DJ/485/DM),
+ *   上楼梯状态机需要"写绝对角 / 判到位 / 保持",所以这里补一层。
+ *   说明 / 用法 / 坑 / 台架自检 见同目录 stair_motor.md
+ * ========================================================================== */
+
+#ifndef STAIR_MOTOR_H
+#define STAIR_MOTOR_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 一、配置(★ 按实车改的都在这里)
+ * ========================================================================== */
+
+#define STAIR_LEG_N                 4u      /* 腿关节数 = 电机台数 */
+#define STAIR_LEG_ID_BASE           1u      /* CAN ID 从 1 开始(1/2/3/4) */
+
+/* ★ 在位掩码:bit0=ID1, bit1=ID2, bit2=ID3, bit3=ID4
+   只对"在位"的电机发帧 —— 对空节点发帧没有 ACK,会一直重发,严重时把总线拖进 bus-off。
+   2026-11-08: 4 台已全部接上 ⇒ 0x0F(若只接部分电机,把对应位清掉)。 */
+#define STAIR_LEG_ACTIVE_MASK       0x0Fu
+
+/* 软限位:±7.2 rad。规格里的最大目标是 7.083186(约 406°),必须留余量。
+   注意这是**上电 0 点起算的相对目标**的限幅,不是电机编码量程。 */
+#define STAIR_POS_LIMIT_RAD         7.2f
+
+/* rs-05 编码量程(±4π),仅用于兜底夹紧,正常碰不到 */
+#define STAIR_POS_DEVICE_LIMIT_RAD  12.57f
+
+/* 位置环:三套参数 ---------------------------------------------------------
+   ★ 电机内置位置环,我们只下发 Kp/Kd(刚度/阻尼)。
+     rs-05 上限:Kp ≤ 500、Kd ≤ 5 —— 超了会被电机量程夹紧(不是报错)。 */
+#define STAIR_GAIN_GROUND_KP        60.0f   /* 平地(动作中):柔一点,防抖 */
+#define STAIR_GAIN_GROUND_KD        1.0f
+/* ★ "到位硬度"由 Kp 决定:2026-11-08 实测 120 太硬(砸到位)、70 仍偏硬
+     ⇒ 降到 55,Kd 提到 2.2(多阻尼,少回弹)。还想更软就 55 → 45 → 35。 */
+#define STAIR_GAIN_STEP_KP          55.0f   /* 上台阶:跟得上但不砸 */
+#define STAIR_GAIN_STEP_KD          2.2f
+
+/* ★ 平地保持(待机):上电/平地跑车时的小力矩,让腿"架住"不下垂
+   太小 ⇒ 架空时腿会慢慢掉;太大 ⇒ 手掰不动、发热。
+   30 大约能顶住腿自重(误差 ~0.1 rad);嫌掉就把 KP 加 10,嫌硬就减 10。 */
+#define STAIR_GAIN_HOLD_KP          30.0f
+#define STAIR_GAIN_HOLD_KD          1.0f
+
+/* ★ 1 = 上电就进入"平地保持"(使能 + 保持档 + 目标 0)
+      ⇒ 底盘在平地跑、或整机被架空时,腿都会被小力矩顶住不掉;
+      0 = 上电失能(腿是软的),只有状态机进第一部分才使能。 */
+#define STAIR_HOLD_AT_BOOT          1
+
+/* ★ 目标斜坡(限速):目标不是一步跳过去,而是按这个角速度走
+   ⇒ 起步/到位都变柔和,不会"砸"到位;同时把腿的转速钉死在这个值。
+   0 = 关闭斜坡(直接跳变,原来的行为)。
+   ★ 约束:必须 ≥ 最短槽需要的角速度。
+     最短槽 431 ms 要跨 3.54 rad ⇒ 需 ≥ 8.21 rad/s;
+     取 9.0 留余量(3.54 rad 用时 393 ms < 431 ms)。
+     ★ 改 slot 时必须同步核对这个值,否则腿会"走不到位"。 */
+#define STAIR_TARGET_RAMP_RAD_S     9.0f
+
+/* 到位判据(|Δ角| 与 |角速度| 同时满足,持续 STAIR_INPOS_HOLD_MS) */
+#define STAIR_INPOS_TOL_RAD         0.02f
+#define STAIR_INPOS_W_RAD_S         0.2f
+#define STAIR_INPOS_HOLD_MS         50u
+
+/* 在线判定:超过这么久没收到反馈 = 掉线 */
+#define STAIR_ONLINE_TIMEOUT_MS     100u
+
+/* 控制频率:500Hz(与 ROBOT/CHASSIS 2ms 同拍,足够) */
+#define STAIR_CONTROL_FREQ_HZ       500u
+
+/* 台架自检(默认关) -------------------------------------------------------
+   STAIR_BENCH_MODE = 1 时:上电自动使能 4 台,只让 1 台按时间线动:
+        0~3s   目标 0
+        3~6s   目标 1.5708 (90°)
+        6~9s   目标 0
+        之后保持 0(或按 STAIR_BENCH_STEP1 写第 1 步绝对目标)
+   ⚠️ 台架必须架空/腿收起,确认不会撞到东西再打开。 */
+#define STAIR_BENCH_MODE            0
+#define STAIR_BENCH_IDX             0u      /* 动哪一台(0 ~ STAIR_LEG_N-1) */
+#define STAIR_BENCH_STEP1           0       /* 1 = 自检末尾写状态1 目标 3.541593 */
+#define STAIR_BENCH_STEP1_RAD       3.541593f
+
+/* ============================================================================
+ * 二、数据/接口
+ * ========================================================================== */
+
+typedef struct
+{
+    float   Pos;            /* 绝对角 [rad],上电 0 点起算 */
+    float   W;              /* 角速度 [rad/s] */
+    float   Target;         /* 当前目标 [rad],上电 0 点起算 */
+    bool    Online;         /* 最近 STAIR_ONLINE_TIMEOUT_MS 内收到反馈 */
+    bool    Enabled;        /* 命令位:已使能 */
+    bool    In_Position;    /* 到位(带 50ms 去抖) */
+    bool    Zero_Valid;     /* 上电 0 点已抓取 */
+    uint8_t Error;          /* 电机反馈里的故障码(0 = 无) */
+} Stair_Leg_Data_t;
+
+/**
+ * @brief 初始化:注册 FDCAN2 回调 + 4 台 LZ(rs-05)各 Init 一次
+ *        内部会写一次运控模式(0x7005=0)并打开主动上报
+ * @note 必须在 Timestamp_Init() 之后、Robot_Init() 里调用
+ */
+void Stair_Motor_Init(void);
+
+/**
+ * @brief 跑一拍(2ms):抓零点 → 限幅 → 下发 Pos/Kp/Kd → 判到位
+ */
+void Stair_Motor_Task(void);
+
+/** @brief 读 4 台数据(只读) */
+const Stair_Leg_Data_t *Stair_Motor_Get(void);
+
+/**
+ * @brief 写单台绝对目标(上电 0 点起算,rad;内部按软限位夹紧)
+ */
+void Stair_Motor_Set_Target(uint8_t idx, float rad);
+
+/** @brief 一次写 4 台(顺序与 ID1..4 一致) */
+void Stair_Motor_Set_Targets(const float *pos);
+
+/** @brief 使能/失能(全部)。失能后不再发运控帧 */
+void Stair_Motor_Enable(bool on);
+
+/** @brief 当前使能状态 */
+bool Stair_Motor_Is_Enabled(void);
+
+/**
+ * @brief 切换位置环参数:0 = 平地(柔),1 = 上台阶(紧)
+ */
+void Stair_Motor_Set_Gain_Mode(uint8_t mode);
+
+/** @brief 当前参数档位 */
+uint8_t Stair_Motor_Get_Gain_Mode(void);
+
+/** @brief 保持:把该台目标设成当前角度(以当前绝对角持续 PID) */
+void Stair_Motor_Hold(uint8_t idx);
+
+/** @brief 4 台全部保持 */
+void Stair_Motor_Hold_All(void);
+
+/** @brief 4 台都到位? */
+bool Stair_Motor_All_In_Position(void);
+
+/** @brief 4 台都在线且零点已抓? */
+bool Stair_Motor_All_Ready(void);
+
+/* ---------------- 诊断(排查"有力矩但不转"用) ---------------- */
+
+/**
+ * @brief 电机当前运行模式(0 = 运控 MIT,本工程必须为 0)
+ * @note 1 = PP 位置,2 = 速度,3 = 电流,4 = 零位,5 = CSP
+ */
+uint8_t Stair_Motor_Get_RunMode(uint8_t idx);
+
+/** @brief 运行模式是否已成功回读到(false = 写参数那帧没通) */
+bool Stair_Motor_Is_RunMode_Valid(uint8_t idx);
+
+/** @brief 累计补写运行模式的次数(>0 说明初始化那帧丢过) */
+uint32_t Stair_Motor_Get_RunMode_Fix_Count(void);
+
+/** @brief CAN2 上收到的合法帧总数(诊断:是不是一帧都没进来) */
+uint32_t Stair_Motor_Get_Rx_Frames(void);
+
+/** @brief CAN2 上收到的全部帧数(含类型/ID 不匹配的) */
+uint32_t Stair_Motor_Get_Rx_All(void);
+
+/** @brief 类型/ID 不匹配被丢弃的帧数 */
+uint32_t Stair_Motor_Get_Rx_Bad(void);
+
+/** @brief 第 idx 台收到的帧数(诊断:哪几台真的在回) */
+uint32_t Stair_Motor_Get_Rx_Count(uint8_t idx);
+
+/** @brief 最近一帧"分发失败"的原始 CAN id(0 = 没失败过;诊断 ID 是否没改) */
+uint32_t Stair_Motor_Get_Unknown_Id(void);
+
+/** @brief 零点未抓时发出的"零力矩询问帧"次数(诊断) */
+uint32_t Stair_Motor_Get_Ping_Count(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // STAIR_MOTOR_H
