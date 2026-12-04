@@ -53,7 +53,7 @@ else ()
     add_compile_options(-Og -g)
 endif ()
 
-include_directories(Core/Inc USB_DEVICE/App USB_DEVICE/Target Drivers/STM32H7xx_HAL_Driver/Inc Drivers/STM32H7xx_HAL_Driver/Inc/Legacy Middlewares/Third_Party/FreeRTOS/Source/include Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2 Drivers/CMSIS/RTOS2/Include Middlewares/ST/STM32_USB_Device_Library/Core/Inc Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc Drivers/CMSIS/Device/ST/STM32H7xx/Include Drivers/CMSIS/Include Middlewares/ST/ARM/DSP/Inc Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F)
+include_directories(Core/Inc USB_DEVICE/App USB_DEVICE/Target Drivers/STM32H7xx_HAL_Driver/Inc Drivers/STM32H7xx_HAL_Driver/Inc/Legacy Middlewares/Third_Party/FreeRTOS/Source/include Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2 Drivers/CMSIS/RTOS2/Include Middlewares/ST/STM32_USB_Device_Library/Core/Inc Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc Drivers/CMSIS/Device/ST/STM32H7xx/Include Drivers/CMSIS/Include Middlewares/ST/ARM/DSP/Inc Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM7/r0p1)
 
 # ★ 手加:自己的代码目录(User 段)。
 #   CLion 的 STM32CubeMX 插件认这两个 BEGIN/END 标记,会保留这一块;
@@ -87,11 +87,17 @@ include_directories(
         User/Device/motor/motor_YS
         User/App
         User/App/motor_task
+        User/App/laser
+        User/App/relay
+        User/App/stair
         User/Bsp/fault
         User/App/debug
         User/Bsp/rc
         User/Device/remote
         User/App/robot
+        User/App/probe
+        User/App/arm
+        User/App/gantry
         User/App/error_task
         User/App/msg_center
         User/App/cmd

@@ -622,10 +622,23 @@ static void Debug_Send_MotorPid(void)
             if (lg[k].Online)     { st |= 0x01u; }
             if (lg[k].Zero_Valid) { st |= 0x02u; }
             if (lg[k].Enabled)    { st |= 0x04u; }
+            if (Stair_Motor_Is_Stalled(k)) { st |= 0x08u; }   /* bit3:堵转标记(不改变力矩) */
+            if (Stair_Motor_Is_Motor_Enabled(k)) { st |= 0x10u; }  /* bit4:驱动器真实使能状态 */
 
             pl[o + 4u] = st;
             pl[o + 5u] = Stair_Motor_Get_RunMode(k);
         }
+
+        /* 灵足驱动器故障码(MError)1 字节/台,放在腿块之后
+           ★ 2026-11-15:用来区分"电机本体故障 / 过流 / 欠压 / 过温",
+             3 号反复失能时看这里就知道驱动器报的是什么。 */
+        for (k = 0u; k < 4u; k++)
+        {
+            pl[DEBUG_PID_LEG_ERR_OFFSET + k] = (uint8_t)Stair_Motor_Get()[k].Error;
+        }
+
+        /* 楼梯状态机当前状态(0=IDLE,1~14) —— 排查"腿不走表"时最关键的一列 */
+        pl[DEBUG_PID_STAIR_STATE_OFFSET] = Stair_Climb_State();
     }
 
     {

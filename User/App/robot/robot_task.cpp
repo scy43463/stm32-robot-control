@@ -16,6 +16,9 @@
 #include "chassis_task.h"   //Chassis_Task():底盘(麦轮)
 #include "gimbal_task.h"    //Gimbal_Task():云台(yaw/pitch)
 #include "highRise_task.h"  //HighRise_Task():末端机构(发射)
+#include "probe_task.h"
+#include "arm_task.h"
+#include "gantry_task.h"
 #include "debug_task.h"
 #include "dev_bmi088.h"
 
@@ -266,8 +269,103 @@ static void start_debug_task(void *argument)
  * 建任务(仿 basic_framework 的 OSTaskInit:所有持续运行的任务都在这里创建)
  *   osThreadNew 在 osKernelStart() 之前调用完全可以 —— 任务会在调度器跑起来后才执行
  * ========================================================================== */
+#if ROBOT_PROBE_ONLY
+static void start_probe_task(void *argument)
+{
+    (void)argument;
+    for (;;)
+    {
+        Probe_Task();
+        osDelay(PROBE_TASK_PERIOD_MS);
+    }
+}
+#endif
+
+#if (ROBOT_ARM_ONLY || ROBOT_UPPER_BODY_ONLY)
+static void start_arm_task(void *argument)
+{
+    (void)argument;
+    uint32_t next = osKernelGetTickCount();
+    for (;;)
+    {
+        Arm_Task();
+        next += ARM_TASK_PERIOD_MS;
+        osDelayUntil(next);
+    }
+}
+#endif
+
+#if (ROBOT_GANTRY_ONLY || ROBOT_UPPER_BODY_ONLY)
+extern volatile uint32_t gantry_task_overrun;
+static void start_gantry_task(void *argument)
+{
+    (void)argument;
+    uint32_t next = osKernelGetTickCount();
+    for (;;)
+    {
+        uint64_t t0 = DWT_GetTimeline_us();
+        Gantry_Task();
+        if ((uint32_t)(DWT_GetTimeline_us() - t0) > (GANTRY_TASK_PERIOD_MS * 1000u))
+        {
+            gantry_task_overrun++;
+        }
+        next += GANTRY_TASK_PERIOD_MS;
+        osDelayUntil(next);
+    }
+}
+#endif
+
 extern "C" void OSTaskInit(void)
 {
+#if ROBOT_UPPER_BODY_ONLY
+    {
+        osThreadAttr_t attr = {};
+        attr.name       = "arm";
+        attr.stack_size = ARM_TASK_STACK;
+        attr.priority   = ARM_TASK_PRIORITY;
+        if (osThreadNew(start_arm_task, nullptr, &attr) == nullptr) { g_thread_create_failed++; }
+    }
+    {
+        osThreadAttr_t attr = {};
+        attr.name       = "gantry";
+        attr.stack_size = GANTRY_TASK_STACK;
+        attr.priority   = GANTRY_TASK_PRIORITY;
+        if (osThreadNew(start_gantry_task, nullptr, &attr) == nullptr) { g_thread_create_failed++; }
+    }
+    return;
+#endif
+#if ROBOT_GANTRY_ONLY
+    {
+        osThreadAttr_t attr = {};
+        attr.name       = "gantry";
+        attr.stack_size = GANTRY_TASK_STACK;
+        attr.priority   = GANTRY_TASK_PRIORITY;
+        if (osThreadNew(start_gantry_task, nullptr, &attr) == nullptr) { g_thread_create_failed++; }
+    }
+    return;
+#endif
+
+#if ROBOT_ARM_ONLY
+    {
+        osThreadAttr_t attr = {};
+        attr.name       = "arm";
+        attr.stack_size = ARM_TASK_STACK;
+        attr.priority   = ARM_TASK_PRIORITY;
+        if (osThreadNew(start_arm_task, nullptr, &attr) == nullptr) { g_thread_create_failed++; }
+    }
+    return;
+#endif
+
+#if ROBOT_PROBE_ONLY
+    {
+        osThreadAttr_t attr = {};
+        attr.name       = "probe";
+        attr.stack_size = PROBE_TASK_STACK;
+        attr.priority   = PROBE_TASK_PRIORITY;
+        if (osThreadNew(start_probe_task, nullptr, &attr) == nullptr) { g_thread_create_failed++; }
+    }
+    return;
+#endif
     /* ⚠️ 一定检查 osThreadNew 的返回值:堆不够时它只会返回 NULL(不报错),
        任务就"静默地不存在" —— 现象是某个功能完全不跑,极难查。
        失败个数记在 g_thread_create_failed(调试器直接看,>0 就说明要加大

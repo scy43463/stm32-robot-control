@@ -15,7 +15,8 @@ extern "C" {
 
 /* ---------------- 周期 ---------------- */
 #define ERROR_TASK_PERIOD_MS        10u     /* 指示刷新(蜂鸣器/RGB 图案) */
-#define ERROR_LOG_PERIOD_MS         100u    /* 关键数据落盘:**10Hz** */
+#define ERROR_LOG_PERIOD_MS         200u    /* 关键数据落盘:5Hz(2026-11-13 由 10Hz 降频,
+                                               降低 W25Q64 页写入压力,避免日志丢字节告警) */
 
 /* ---------------- 蜂鸣器图案参数 ---------------- */
 #define ERROR_BEEP_ON_MS            80u     /* 一声响多久 */

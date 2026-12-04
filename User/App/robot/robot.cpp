@@ -32,6 +32,9 @@
 #include "chassis_task.h"    //底盘(麦轮)
 #include "gimbal_task.h"     //云台(yaw/pitch)
 #include "highRise_task.h"  //末端机构(发射/升降)
+#include "probe_task.h"
+#include "gantry_task.h"
+#include "arm_task.h"
 #include "debug_task.h"     //调试遥测(串口 → 上位机)
 #include "laser/laser_task.h"  //激光测距(PLS-A60,USART10 19200)
 #include "stair/stair_motor.h" //腿部 LZ 上层 + 绝对位置环(FDCAN2)
@@ -45,6 +48,11 @@
 #if ROBOT_HAVE_MOTOR
 #include "motor_task.h"
 #endif
+
+/* ★ 是否用裁判系统门控运动(2026-11-13:本车不用裁判系统 ⇒ 0)
+   0 = Motion_Allowed 恒为 true,底盘永远不会因为"裁判在线但比赛没开始"被锁死;
+   1 = 恢复比赛逻辑:裁判在线时只有 Game_Progress == 4(比赛中)才允许运动。 */
+#define ROBOT_USE_REFEREE_GATE   0
 
 /* ---- 调试用的自检结果(调试器直接看这几个变量)---- */
 volatile bool imu_ext_init_ok = false;  /* second IMU (DM-IMU-L1) init ok */
@@ -154,6 +162,35 @@ extern "C" void Robot_Init(void)
 
     Timestamp_Init(&htim5);
     can_filter_init();
+
+#if ROBOT_PROBE_ONLY
+    /* bench probe: only the 3 arm motors are polled, nothing is driven */
+    Power_5V_Enable(true);
+    Probe_Init();
+    return;
+#endif
+
+#if ROBOT_UPPER_BODY_ONLY
+    /* 上装综合模式:机械臂(RS485+FDCAN2) + 龙门架三轴(FDCAN3)同时初始化 */
+    Power_5V_Enable(true);
+    (void)Arm_Init();
+    (void)Gantry_Init();
+    return;
+#endif
+
+#if ROBOT_ARM_ONLY
+    /* arm bench: 2x IM6014 on the shared RS-485 bus + RS-05 on FDCAN2 */
+    Power_5V_Enable(true);
+    (void)Arm_Init();
+    return;
+#endif
+
+#if ROBOT_GANTRY_ONLY
+    /* gantry bench: 2x LingZu RS-05 on FDCAN3 (read-only probe) */
+    Power_5V_Enable(true);
+    (void)Gantry_Init();
+    return;
+#endif
 
     /* 2) 各子系统初始化(只初始化 + 注册接收回调,不建任务) */
 #if ROBOT_HAVE_MOTOR
@@ -318,12 +355,17 @@ extern "C" void Robot_Task(void)
     referee_hp       = Referee_Get()->Hp;
     referee_stage_s  = Referee_Get_Stage_Remain();
     referee_progress = Referee_Get()->Game_Progress;
-    /* ---- 决策层:按流程图,裁判系统 → robot → chassis/gimbal/highRise ----
-       裁判系统离线(练习/调试)⇒ 一律允许;在线 ⇒ 只有比赛进行中(Game_Progress == 4)才允许 */
+    /* ---- 决策层:裁判系统 → robot → chassis/gimbal/highRise ----
+       ★ 本车不用裁判系统(2026-11-13 确认) ⇒ ROBOT_USE_REFEREE_GATE = 0,
+         永远允许运动;避免"裁判在线但比赛没开始"把底盘锁死(摇杆推不动)。 */
     s_robot.Seq++;
     s_robot.Referee_Online = referee_online;
     s_robot.Referee_Progress = referee_progress;
+#if ROBOT_USE_REFEREE_GATE
     s_robot.Motion_Allowed = (!referee_online) || (referee_progress == 4u);
+#else
+    s_robot.Motion_Allowed = true;
+#endif
     s_robot.Shoot_Allowed = s_robot.Motion_Allowed;
     s_robot.Mode_Limit = s_robot.Motion_Allowed ? 0u : 2u;
     (void)Msg_Publish(MSG_TOPIC_ROBOT, &s_robot, (uint16_t)sizeof(s_robot));

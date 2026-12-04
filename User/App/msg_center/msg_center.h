@@ -32,6 +32,8 @@ typedef enum
     MSG_TOPIC_HIGHRISE,     /* highRise      → error */
     MSG_TOPIC_MOTOR,        /* 电机/设备状态 → error */
     MSG_TOPIC_ROBOT,        /* robot         → chassis/gimbal/highRise : 决策层门控 */
+    MSG_TOPIC_GANTRY_CMD,   /* 上位机/robot  → gantry : 米制坐标目标 (Gantry_Coord_Cmd_t) */
+    MSG_TOPIC_GANTRY_FB,    /* gantry        → robot/上位机 : 米制坐标反馈 (Gantry_Coord_Feedback_t) */
     MSG_TOPIC_COUNT
 } Enum_Msg_Topic;
 

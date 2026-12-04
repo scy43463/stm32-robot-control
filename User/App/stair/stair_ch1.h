@@ -36,7 +36,7 @@ extern "C" {
    = 0.6 × 手动最大前进(CMD_MAX_VX = 1.0 m/s) = 0.6 m/s
    ★ 若实测"手动推到底"不是 1.0 m/s,按实测值重算:0.6 × 实测值
    ★ 若方向反(车往后走),把本值取负 */
-#define STAIR_FORWARD_SPEED     0.6f
+#define STAIR_FORWARD_SPEED     0.4f
 
 /* 台架标定用:1 = 强制进入"接管-自动前进"(忽略上层设置的 mode),只用于标定,测完改 0 */
 #define STAIR_CH1_BENCH_FORCE_AUTO  0

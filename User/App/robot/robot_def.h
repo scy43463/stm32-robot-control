@@ -114,4 +114,30 @@
 #define MOTOR_485_ENABLE        0       /* 实车只有大疆舵向, 无 485 电机 ✓ */
 #define MOTOR_485_AUTO_ENABLE   0
 
+/* ---- PROBE (temporary bench bring-up): check if the 3 arm motors are there.
+   1 = only the probe task runs (no chassis / stair / arm control).           */
+#define ROBOT_PROBE_ONLY        0
+#define PROBE_TASK_PERIOD_MS    2u
+#define PROBE_TASK_PRIORITY     osPriorityHigh
+#define PROBE_TASK_STACK        2048u
+
+/* ---- 上装综合模式(机械臂 + 龙门架并行运行, 总线物理隔离:
+ *   arm    = RS485(USART2, J1/J2 6014) + FDCAN2(J3 RS-05)
+ *   gantry = FDCAN3(M1 Z轴 0~0.21m + M2 翻转 360° + M3 底座X轴 0~0.30m) ---- */
+#define ROBOT_UPPER_BODY_ONLY   1       /* 1 = 同时启动 arm + gantry(上位机视觉统一米制坐标控上装) */
+
+/* ---- ARM (2x Unitree 6014 on RS485 + RS-05 on CAN2) ----
+   1 = only the arm task runs (no chassis / gimbal / highRise / DJI motors). */
+#define ROBOT_ARM_ONLY          0
+#define ARM_TASK_PERIOD_MS      2u      /* 500 Hz: one 6014 frame per tick, alternating */
+#define ARM_TASK_PRIORITY       osPriorityHigh
+#define ARM_TASK_STACK          3072u
+
+/* ---- GANTRY (3x LingZu RS-05 on FDCAN3: M1=Z, M2=Flip, M3=X-base) ----
+   1 = only the gantry task runs. */
+#define ROBOT_GANTRY_ONLY       0
+#define GANTRY_TASK_PERIOD_MS   2u      /* 500 Hz */
+#define GANTRY_TASK_PRIORITY    osPriorityHigh
+#define GANTRY_TASK_STACK       2048u
+
 #endif // ROBOT_DEF_H

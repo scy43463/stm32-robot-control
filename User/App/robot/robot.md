@@ -83,6 +83,26 @@ osKernelStart();                      // ④ 调度器接管,此后 main 里的�
   报错是一长串 `unknown type name 'class'` / `'motor_Control_mode'`。
 * 需要给 C 侧用就写一个 `extern "C"` 函数(本目录的 `Robot_Init()` 就是范例)。
 
+## 裁判系统门控（2026-11-13 已关掉）
+
+`Robot_Task()` 里原有一道门控：
+
+```c
+s_robot.Motion_Allowed = (!referee_online) || (referee_progress == 4u);
+```
+
+含义是"裁判系统在线时，只有比赛进行中（`Game_Progress == 4`）才允许底盘运动"。
+问题是**练习时接了裁判系统、但比赛没开始**，底盘会被强制全零，表现就是"摇杆推不动"。
+
+本车不用裁判系统，所以在 `robot.cpp` 顶部加了开关：
+
+```c
+#define ROBOT_USE_REFEREE_GATE   0    /* 0 = 永远允许运动；1 = 恢复比赛逻辑 */
+```
+
+⚠️ 恢复比赛逻辑时改回 `1` 即可，其余代码不用动。
+⚠️ 裁判系统**离线**时本来就一律允许，所以拔掉裁判线也能正常跑。
+
 ## 相关
 
 * `User/Device/motor/电机使用说明.md` —— 电机怎么用(初始化/接收/1kHz/PD/坑)

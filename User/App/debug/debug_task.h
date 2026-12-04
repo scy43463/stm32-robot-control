@@ -40,9 +40,12 @@ extern "C" {
 #define DEBUG_ID_TELEMETRY      0x0101u     /* 机器人 → 上位机:旧的大遥测帧 */
 #define DEBUG_ID_MOTOR_PID      0x0102u     /* 极简帧:编码器速度 + 速度环目标/反馈 */
 #define DEBUG_VERSION_PID       2u
-/* 40:电机/光电;40 起故障诊断;60 起 IMU;84 起遥控器;116 起激光测距;120 起灵足腿 */
-#define DEBUG_MOTOR_PID_PAYLOAD 144u
+/* 40:电机/光电;40 起故障诊断;60 起 IMU;84 起遥控器;116 起激光测距;120 起灵足腿;
+   144 起灵足**驱动器故障码**(4B,每台 1 字节 MError);148 起楼梯状态机状态 */
+#define DEBUG_MOTOR_PID_PAYLOAD 152u
 #define DEBUG_MOTOR_PID_FRAME   (8u + DEBUG_MOTOR_PID_PAYLOAD + 2u)
+#define DEBUG_PID_LEG_ERR_OFFSET    144u   /* 4B:灵足 1~4 的 MError 故障码 */
+#define DEBUG_PID_STAIR_STATE_OFFSET 148u  /* 1B:楼梯状态机当前状态(0=IDLE,1~14) */
 #define DEBUG_PID_IMU_OFFSET     60u   /* 6 × f32: roll/pitch/yaw + gx/gy/gz */
 #define DEBUG_PID_RC_OFFSET      84u   /* 32B: 在线/拨杆/鼠标/键盘/杆量/收帧数 */
 /* 116 起:激光测距 4B

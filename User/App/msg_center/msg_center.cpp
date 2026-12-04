@@ -29,7 +29,8 @@ static Msg_Ring_t s_rings[MSG_TOPIC_COUNT];
 
 static const char *const s_topic_name[MSG_TOPIC_COUNT] = {
     "rc", "minipc", "referee", "cmd", "imu_chassis", "imu_gimbal",
-    "chassis", "gimbal", "highrise", "motor", "robot"
+    "chassis", "gimbal", "highrise", "motor", "robot",
+    "gantry_cmd", "gantry_fb"
 };
 
 /* ============================================================================

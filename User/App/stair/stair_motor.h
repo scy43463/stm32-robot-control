@@ -63,6 +63,13 @@ extern "C" {
       0 = 上电失能(腿是软的),只有状态机进第一部分才使能。 */
 #define STAIR_HOLD_AT_BOOT          1
 
+/* ★ 台架自动诊断(2026-11-15,⚠️ 仅测试用,正式必须改回 0)
+   1 = 每 3 s 一个阶段,只动 3 号腿:±0.4 rad × Kp(20/40),用来判断
+       "哪个方向转不动" 和 "降 Kp 能否避免 E10 过载"。
+   0 = 正常(由 stair_climb 状态机给目标)。
+   ★ 2026-11-15 诊断完成:3 号负向只有约 -0.07 rad 行程,表中 -0.4 已改为 0.0。 */
+#define STAIR_DIAG_MODE             0
+
 /* ★ 目标斜坡(限速):目标不是一步跳过去,而是按这个角速度走
    ⇒ 起步/到位都变柔和,不会"砸"到位;同时把腿的转速钉死在这个值。
    0 = 关闭斜坡(直接跳变,原来的行为)。
@@ -70,7 +77,16 @@ extern "C" {
      最短槽 431 ms 要跨 3.54 rad ⇒ 需 ≥ 8.21 rad/s;
      取 9.0 留余量(3.54 rad 用时 393 ms < 431 ms)。
      ★ 改 slot 时必须同步核对这个值,否则腿会"走不到位"。 */
-#define STAIR_TARGET_RAMP_RAD_S     9.0f
+/* ★ 2026-11-15 台架实测:9.0 rad/s 对 3.54 rad 的台阶步没有余量(电机跟得吃力 → E10),
+   暂时降到 4.5(配合 slot 翻倍);确认能跑通后可逐步往回收(≤ 最短槽需要的角速度)。 */
+#define STAIR_TARGET_RAMP_RAD_S     4.5f
+
+/* 防暴冲(2026-11-14):斜坡起点与**实际位置**差超过它 ⇒ 先把斜坡同步到实际位置。
+   作用:①失能后腿掉了/被手掰过时不会"一步跳 7 rad"导致过流(E10);
+        ②实测 1/2 号若目标瞬间跳到 7.08 会直接堵转过载,必须靠这个"慢慢喂"才跟得上。
+   ⚠️ 2026-11-15 试验过改成 6.0(想让它更快跟上表),结果 1/2 号立刻 E10 堵转,
+      故恢复 0.5。 */
+#define STAIR_RAMP_SYNC_RAD         0.50f
 
 /* 到位判据(|Δ角| 与 |角速度| 同时满足,持续 STAIR_INPOS_HOLD_MS) */
 #define STAIR_INPOS_TOL_RAD         0.02f
@@ -173,6 +189,28 @@ bool Stair_Motor_Is_RunMode_Valid(uint8_t idx);
 
 /** @brief 累计补写运行模式的次数(>0 说明初始化那帧丢过) */
 uint32_t Stair_Motor_Get_RunMode_Fix_Count(void);
+
+/** @brief 累计补发使能帧的次数(>0 说明上电那条 enable 帧丢过/电机当时还没启动完) */
+uint32_t Stair_Motor_Get_Enable_Fix_Count(void);
+
+/**
+ * @brief 该台是否已被"使能熔断"(10 s 内补使能超过 5 次 ⇒ 停用,避免越救越热)
+ * @note 复位方式:Stair_Motor_Enable(false) 后再 Enable(true)
+ */
+bool Stair_Motor_Is_Quarantined(uint8_t idx);
+
+/**
+ * @brief 该台是否处于"堵转保护"(误差大且不转 ⇒ 已放开力矩,0 电流)
+ * @note 遥测 flags 的 bit3 就是这个状态
+ */
+bool Stair_Motor_Is_Stalled(uint8_t idx);
+
+/**
+ * @brief 该台**驱动器自己报的**使能状态(pattern == 运行)
+ * @note 与 Stair_Leg_Data_t::Enabled 不同:那个是"我们在命令它使能",这个是电机真实状态。
+ *       遥测 flags 的 bit4 就是这个;为 0 且 bit2 为 1 ⇒ 驱动器已进入保护(过温/过流)。
+ */
+bool Stair_Motor_Is_Motor_Enabled(uint8_t idx);
 
 /** @brief CAN2 上收到的合法帧总数(诊断:是不是一帧都没进来) */
 uint32_t Stair_Motor_Get_Rx_Frames(void);

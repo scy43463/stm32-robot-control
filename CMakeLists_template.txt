@@ -86,11 +86,17 @@ include_directories(
         User/Device/motor/motor_YS
         User/App
         User/App/motor_task
+        User/App/laser
+        User/App/relay
+        User/App/stair
         User/Bsp/fault
         User/App/debug
         User/Bsp/rc
         User/Device/remote
         User/App/robot
+        User/App/probe
+        User/App/arm
+        User/App/gantry
         User/App/error_task
         User/App/msg_center
         User/App/cmd
