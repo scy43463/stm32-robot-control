@@ -77,7 +77,7 @@ CMD = {
     "SET_CALIBRATED": 10, "CALIB_START": 11, "ESTOP": 12, "CLEAR_FAULT": 13,
     "SET_TORQUE": 14, "SET_CART_GAINS": 15, "SET_HOME": 16, "SET_MOUNT": 17,
     "SET_TRAJ": 18, "SET_TAU_LIMIT": 19, "SET_DYN": 20, "SET_PAYLOAD": 21,
-    "SET_HOLD": 22, "SET_LIFT": 23, "SET_VACUUM": 24, "SET_PICK": 25, "SET_GO": 26, "SET_VJMAX": 27, "SET_DAMP_GAINS": 28, "SET_J3": 29, "SET_STIFF": 30, "GRASP_LIFT": 31, "GO_INIT": 32, "CYCLE_GRASP": 33, "PLAN_MOVE": 34, "SET_Q1_LOCK": 35, "SET_Q2_LOCK": 36,
+    "SET_HOLD": 22, "SET_LIFT": 23, "SET_VACUUM": 24, "SET_PICK": 25, "SET_GO": 26, "SET_VJMAX": 27, "SET_DAMP_GAINS": 28, "SET_J3": 29, "SET_STIFF": 30, "GRASP_LIFT": 31, "GO_INIT": 32, "CYCLE_GRASP": 33, "PLAN_MOVE": 34, "SET_Q1_LOCK": 35, "SET_Q2_LOCK": 36, "CYCLE_PLACE": 37, "SET_SUCK": 38, "CYCLE_GRASP_SMALL": 39,
 }
 MODE = {"OFF": 0, "DAMP": 1, "JOINT": 2, "CART": 3, "CALIB": 4, "TORQUE": 5}
 STATE = {0: "OFF", 1: "INIT", 2: "DAMP", 3: "JOINT", 4: "CART", 6: "FAULT",
@@ -309,6 +309,18 @@ class Arm:
     def plan_move(self, sx=0.0, sy=0.0, ex=0.0, ey=0.0, T=0.0, h=0.0):
         """Bezier move: start xy (0,0 = current), end xy, duration T, bulge h"""
         return self.send("PLAN_MOVE", [sx, sy, ex, ey, T, h])
+
+    def set_suck(self, mode):
+        """直接点 PE2(1=吸气)/PE3(2=喷气)/0=停, 不动 PE13"""
+        return self.send("SET_SUCK", u8=int(mode))
+
+    def cycle_grasp_small(self, **kw):
+        """小箱子抓取(39) —— 预留, 固件尚未实现"""
+        return self.send("CYCLE_GRASP_SMALL", [])
+
+    def cycle_place(self, dwell_ms=0.0, speed=0.0, T=0.0):
+        """放下(37): 底座先到抓取位 -> 下放(保持吸取) -> 到底喷气 -> 抬起 -> 底座回位"""
+        return self.send("CYCLE_PLACE", [dwell_ms, speed, T])
 
     def cycle_grasp(self, h=0.10, dwell_ms=0.0, speed=0.12, T=0.0):
         """one full grasp: initial state -> pick -> suck -> post-grasp pose"""

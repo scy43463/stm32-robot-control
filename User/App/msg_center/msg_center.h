@@ -34,8 +34,63 @@ typedef enum
     MSG_TOPIC_ROBOT,        /* robot         → chassis/gimbal/highRise : 决策层门控 */
     MSG_TOPIC_GANTRY_CMD,   /* 上位机/robot  → gantry : 米制坐标目标 (Gantry_Coord_Cmd_t) */
     MSG_TOPIC_GANTRY_FB,    /* gantry        → robot/上位机 : 米制坐标反馈 (Gantry_Coord_Feedback_t) */
+    MSG_TOPIC_END_SERVO,    /* arm/上位机    → 末端舵机驱动 : 翻转/归零指令 (Msg_End_Servo_Cmd_t) */
+    MSG_TOPIC_CHASSIS_LIFT, /* 上位机/robot  → chassis_lift : 底盘原地抬升/降落指令 (Msg_Chassis_Lift_Cmd_t) */
+    MSG_TOPIC_PLATFORM_30CM,/* 上位机/robot  → platform_30cm: 上/下 30cm 高台指令 (Msg_Platform_30cm_Cmd_t) */
     MSG_TOPIC_COUNT
 } Enum_Msg_Topic;
+
+/* 上/下 30cm 高台独立指令(与爬楼梯/原地抬升彻底解耦, 供上位机单独调用) */
+typedef enum
+{
+    MSG_PLATFORM_30CM_NONE = 0u,
+    MSG_PLATFORM_30CM_UP   = 1u,    /* 状态 1: 上 30cm 高台 (L1 -> L2, 含 PA0 继电器配合) */
+    MSG_PLATFORM_30CM_DOWN = 2u,    /* 状态 2: 下 30cm 高台 (L2 -> L1, 含 PA0 防翘尾 + 柔着陆) */
+    MSG_PLATFORM_30CM_STOP = 3u,    /* 急停: 锁当前角 + 断继电器 + 停车 */
+} Enum_Msg_Platform_30cm_Action;
+
+typedef struct
+{
+    uint8_t action;         /* Enum_Msg_Platform_30cm_Action */
+    uint8_t _pad[3];
+} Msg_Platform_30cm_Cmd_t;
+
+/* 底盘四腿独立抬升/降落指令(解耦上位机与底层抬升电机, 与爬楼梯状态机互锁) */
+typedef enum
+{
+    MSG_CHASSIS_LIFT_NONE  = 0u,
+    MSG_CHASSIS_LIFT_RAISE = 1u,    /* 状态 1: 四腿同步抬升至最大安全高度(或 height_m)并持续保持 */
+    MSG_CHASSIS_LIFT_LOWER = 2u,    /* 状态 2: 四腿同步平稳降回平地零位 */
+    MSG_CHASSIS_LIFT_STOP  = 3u,    /* 急停: 就地锁当前高度 */
+} Enum_Msg_Chassis_Lift_Action;
+
+typedef struct
+{
+    uint8_t  action;        /* Enum_Msg_Chassis_Lift_Action */
+    uint8_t  _pad[3];
+    float    height_m;      /* 可选目标高度 [m]; <= 0 表示默认最大安全高度 (≈ 0.316 m) */
+} Msg_Chassis_Lift_Cmd_t;
+
+/* 末端执行器旋转指令(解耦机械臂与具体舵机品牌/通信方式) */
+typedef enum
+{
+    MSG_END_SERVO_NONE     = 0u,
+    MSG_END_SERVO_FLIP_180 = 1u,    /* 物体完全抓起后极速转 180° */
+    MSG_END_SERVO_HOME     = 2u,    /* 物体放下抬离后极速回 0° */
+    MSG_END_SERVO_MOVE     = 3u,    /* 自定义位置 pos(500..2500) + time_ms */
+    MSG_END_SERVO_STOP     = 4u,    /* 停止 */
+    MSG_END_SERVO_RELEASE  = 5u,    /* 释力 */
+    MSG_END_SERVO_RECOVER  = 6u,    /* 恢复扭力 */
+} Enum_Msg_End_Servo_Action;
+
+typedef struct
+{
+    uint8_t  action;        /* Enum_Msg_End_Servo_Action */
+    uint8_t  id;            /* 0..254, 255 = 默认/广播 */
+    uint16_t pos;           /* action == MOVE 时有效 */
+    uint16_t time_ms;       /* 0 = 使用驱动默认极速 */
+    uint16_t _pad;
+} Msg_End_Servo_Cmd_t;
 
 /* ---------------- 生产者 ---------------- */
 

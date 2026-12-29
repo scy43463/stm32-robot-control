@@ -150,7 +150,7 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM12_Init();
   MX_SPI6_Init();
-  MX_USART10_UART_Init();
+  MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
   /* ★ 采样 1:MX_OCTOSPI2_Init() 之后、Robot_Init() 之前的 OSPI 状态
      (1=READY 正常 ; 2/4 = 已经忙 ⇒ 问题在 main 里的初始化) */

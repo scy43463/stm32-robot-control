@@ -99,6 +99,7 @@ static uint32_t s_boot_ms = 0u;
  * 三、底层收发
  * ========================================================================== */
 
+#if LASER_ENABLE
 extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart == &huart10)
@@ -116,11 +117,19 @@ extern "C" void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         (void)HAL_UART_Receive_IT(&huart10, &s_rx_byte, 1u);
     }
 }
+#endif /* LASER_ENABLE */
 
+#if LASER_ENABLE
 static void Laser_Send_Buf(const uint8_t *__buf, uint16_t __len)
 {
     (void)HAL_UART_Transmit(&huart10, (uint8_t *)__buf, __len, 10u);
 }
+#else
+static void Laser_Send_Buf(const uint8_t *__buf, uint16_t __len)
+{
+    (void)__buf; (void)__len;   /* LASER_ENABLE=0: PE2/PE3 已改作 GPIO, huart10 不存在 */
+}
+#endif
 
 static void Laser_Send_Autobaud(void)
 {
@@ -269,6 +278,7 @@ static void Laser_Parse_Byte(uint8_t __b, uint32_t __now)
 
 void Laser_Init(void)
 {
+#if LASER_ENABLE
     s_ring_w = 0u;
     s_ring_r = 0u;
     s_line_ready = false;
@@ -309,10 +319,14 @@ void Laser_Init(void)
     s_boot_step = 1u;
 
     s_inited = true;
+#else
+    /* LASER_ENABLE=0: PE2/PE3 改作 GPIO, 不初始化串口 */
+#endif
 }
 
 void Laser_Task(void)
 {
+#if LASER_ENABLE
     const uint32_t now = (uint32_t)Timestamp_Get_Ms();
 
     if (!s_inited)
@@ -372,39 +386,70 @@ void Laser_Task(void)
             s_boot_step = 1u;       /* 由 ②.5 接着发开激光 + 连续测量 */
         }
     }
+#else
+    /* LASER_ENABLE=0: 无动作 */
+#endif
 }
 
 int32_t Laser_Get_Mm(void)
 {
+#if LASER_ENABLE
     return s_mm;
+#else
+    return -1;
+#endif
 }
 
 bool Laser_Is_Valid(void)
 {
+#if LASER_ENABLE
     return s_valid;
+#else
+    return false;
+#endif
 }
 
 uint32_t Laser_Get_Ok_Count(void)
 {
+#if LASER_ENABLE
     return s_ok_count;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t Laser_Get_Err_Count(void)
 {
+#if LASER_ENABLE
     return s_err_count;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t Laser_Get_Rx_Bytes(void)
 {
+#if LASER_ENABLE
     return s_rx_bytes;
+#else
+    return 0u;
+#endif
 }
 
 uint32_t Laser_Get_Baud(void)
 {
+#if LASER_ENABLE
     return LASER_BAUD;
+#else
+    return 0u;
+#endif
 }
 
 const char *Laser_Get_Last_Line(void)
 {
+#if LASER_ENABLE
     return s_last_line;
+#else
+    return "";
+#endif
 }

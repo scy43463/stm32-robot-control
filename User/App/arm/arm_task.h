@@ -60,8 +60,8 @@ extern "C" {
 #define ARM_Q2_OFFSET_DEFAULT    0.0f
 #define ARM_DIR1_DEFAULT         (-1)
 #define ARM_DIR2_DEFAULT         (-1)
-#define ARM_PZERO1_DEFAULT       0.460f
-#define ARM_PZERO2_DEFAULT       4.396f
+#define ARM_PZERO1_DEFAULT       1.5248f  /* 2026-12-11 新 6014 实测竖直机械死点零位 */
+#define ARM_PZERO2_DEFAULT       1.6639f  /* 2026-12-11 新 6014 实测收回位零位 */
 #define ARM_ZERO_FIXED           1     /* 1 = use the constants above (survive reboot) */
 
 /* joint soft limits [rad].
@@ -70,10 +70,10 @@ extern "C" {
  * q2 = 0) and was walked to 0.90+.  Limits stay a little inside that:
  *   q1 [0.05, 1.56]  -- 1.57 is the mechanical stop, never command it
  *   q2 [-0.10, 1.30] -- the upper end is not yet measured, widen after probing */
-#define ARM_Q1_MIN_DEFAULT       0.05f
-#define ARM_Q1_MAX_DEFAULT       1.580f   /* the taught initial pose sits at 1.574 (against the vertical stop) */
-#define ARM_Q2_MIN_DEFAULT       0.00f   /* real mechanical stop */
-#define ARM_Q2_MAX_DEFAULT       3.20f
+#define ARM_Q1_MIN_DEFAULT       (-1.05f) /* 2026-12-20 覆盖新小箱子抓取位 q1=-0.8823 rad */
+#define ARM_Q1_MAX_DEFAULT       1.750f   /* 覆盖新 6014 竖直死点 */
+#define ARM_Q2_MIN_DEFAULT       (-2.60f) /* 2026-12-11 覆盖实测初始折叠位 q2=-2.0519 rad */
+#define ARM_Q2_MAX_DEFAULT       3.50f
 
 /* MIT gains.
  * kp/kd measured on this bench 2026-11-23 with the identified model:
@@ -81,10 +81,10 @@ extern "C" {
  *   both with std ~1e-4 rad over 2 s (no hunting), so 150/3 is the default.
  * Why not higher: >200 starts to amplify the 6014's coarse speed feedback
  * (kd * measured velocity noise) and the arm buzzes. */
-#define ARM_KP1_DEFAULT          120.0f   /* 300 excited a 14 Hz structural mode */
-#define ARM_KD1_DEFAULT          2.50f
-#define ARM_KP2_DEFAULT          120.0f
-#define ARM_KD2_DEFAULT          2.50f
+#define ARM_KP1_DEFAULT          135.0f     /* 极限竞速稳态档: 提高刚度与阻尼抑制高速滞后与甩尾 */
+#define ARM_KD1_DEFAULT          2.40f
+#define ARM_KD2_DEFAULT          2.60f
+#define ARM_KP2_DEFAULT          130.0f
 
 /* DAMP = float / teach: gravity feed-forward + a very soft position loop.
  *
@@ -108,8 +108,8 @@ extern "C" {
  * measured: J2 with kp=20/kd=2 felt "stiff" (kd*1 rad/s = 2 N.m of pure drag). */
 #define ARM_DAMP_KP              18.0f   /* J1 */
 #define ARM_DAMP_KD              1.00f
-#define ARM_DAMP_KP2             10.0f   /* J2: soft (this is motor ID 2) */
-#define ARM_DAMP_KD2             0.30f
+#define ARM_DAMP_KP2             3.0f    /* J2: 实测轻盈无阻力手感 */
+#define ARM_DAMP_KD2             0.15f
 #define ARM_DAMP_FOLLOW_ERR      0.04f   /* deadband kept for the small-angle feel */
 #define ARM_DAMP_FOLLOW_VMAX     2.50f
 /* ★ when to follow the hand.  A residual / kp bigger than the deadband used to
@@ -124,8 +124,8 @@ extern "C" {
 #define ARM_DAMP_REF_MARGIN      0.35f   /* [rad] */
 
 /* joint trajectory (trapezoid: guide gain -> vmax -> amax) */
-#define ARM_JOINT_VMAX_DEFAULT   0.60f
-#define ARM_JOINT_AMAX_DEFAULT   2.00f
+#define ARM_JOINT_VMAX_DEFAULT   2.20f
+#define ARM_JOINT_AMAX_DEFAULT   7.00f
 /* guide gain of the joint trapezoid: e*K gives the wanted velocity, so the
    last radians converge with tau = 1/K.  6.0 took ~0.8 s to settle (which
    dominated phase (1) of the grasp cycle); 20.0 keeps the profile triangular
@@ -157,11 +157,27 @@ extern "C" {
 #define ARM_INT_DEADBAND         0.006f  /* [rad] */
 
 /* feed-forward / torque limit */
-#define ARM_TAU_LIMIT_DEFAULT    12.0f
+/* 12 N.m 在 0.35 m 上是 34 N 末端力, 顶到东西会把整车推得发震;
+   6 N.m 仍高于最恶劣姿态的重力(约 5.2), 不会削掉重力前馈。 */
+/* 前馈不是反馈: 它不会因为接触误差而暴涨(真正的接触力由 ARM_ERR_CLAMP 兜),
+   所以这里放宽到 14, 保证向下姿态的重力/速度前馈不被削顶。 */
+#define ARM_TAU_LIMIT_DEFAULT    14.0f      /* 恢复原值: 与大箱子完全一致 */
+/* 0.03 太紧: 连刹车力矩也只有 3 N.m, 高速段刹不住会冲过头触发跟随故障
+   (实测冲过目标 90 mm -> FAULT 8)。0.06 在 kp=100 下是 6 N.m:
+   够停住、又只有原来 12 N.m 的一半。 */
+/* ★ 触底保护: 下探段(相位 8)里实测位落后参考位超过这么多, 认为顶到东西了,
+   立刻冻结参考(不再往下压)。原来没有这个保护, 3 mm 的设定下压会变成 7.5 mm 的实际下探
+   (触底后继续挤), 吸盘/工件都吃多余的力。 */
+#define ARM_PRESS_ABORT_ERR      0.020f
+#define ARM_ERR_CLAMP_DEFAULT    0.130f     /* 极限加减速段提供充足 PD 跟踪力矩, 留足带箱余量 */
+/* 掉线判定的去抖时间: 必须连续失联超过这么久才报 OFFLINE 故障。
+   原来只要有一拍 s_online=false 就立刻 Fault_Set -> 力矩全零 -> 臂自由下落
+   (实测收臂到位后 0.4 s 掉 98 mm)。300 ms 内的单帧抖动不该判死。 */
+#define ARM_OFFLINE_DEBOUNCE_MS  800u   /* 300->800: 偶发丢帧不再中断动作; 真断开时多保持 0.5s */
 #define ARM_TEMP_WARN_C          65.0f
 #define ARM_TEMP_FAULT_C         80.0f
-#define ARM_FOLLOW_ERR_RAD       0.35f
-#define ARM_FOLLOW_MS            400u
+#define ARM_FOLLOW_ERR_RAD       0.45f
+#define ARM_FOLLOW_MS            600u
 
 /* gravity acceleration (payload model) */
 #define ARM_GRAV_ACC             9.80665f
@@ -179,12 +195,13 @@ extern "C" {
  * The coefficients are frame-dependent: they belong to q = offset + dir*(p-pzero)
  * with dir = -1.  Changing dir / q_offset invalidates them -- re-identify.
  */
-#define ARM_GRAV_GAC_DEFAULT     5.08891f
-#define ARM_GRAV_GAS_DEFAULT     0.54998f
-#define ARM_GRAV_GBC_DEFAULT    (-0.82410f)
-#define ARM_GRAV_GBS_DEFAULT    (-0.40497f)
-#define ARM_GRAV_GC1_DEFAULT     0.17205f
-#define ARM_GRAV_GC2_DEFAULT    (-0.01861f)
+/* 2026-12-11 装车实测 18 点双向扫频重拟合(新 6014, 24.5V, q1 0.80..1.48 x q2 0.20..2.00, 含滞回 RMS=0.386/0.236 N.m) */
+#define ARM_GRAV_GAC_DEFAULT     5.51861f
+#define ARM_GRAV_GAS_DEFAULT    (-1.71883f)
+#define ARM_GRAV_GBC_DEFAULT     0.52915f
+#define ARM_GRAV_GBS_DEFAULT    (-0.00195f)
+#define ARM_GRAV_GC1_DEFAULT    (-2.25334f)
+#define ARM_GRAV_GC2_DEFAULT     0.24510f
 /* harness / return-spring stiffness [N.m/rad]:  tau1 += k1*q1, tau2 += k2*q2.
  * LOCAL fit over q1 0.65..1.55 / q2 0.12..0.95 -- do not extrapolate.
  * Set both to 0 to fall back to the plain 6-parameter model. */
@@ -242,48 +259,171 @@ extern "C" {
  * q1=90.20 deg, q2=0.20 deg -> end effector (-2.3, +497.0) mm, i.e. straight up
  * at full stretch (r = L1+L2).  That is a boundary/singular configuration, so
  * GO_INIT drives it in JOINT space instead of through a Cartesian IK path. */
-#define ARM_INIT_Q1_DEFAULT      1.57437f
-#define ARM_INIT_Q2_DEFAULT      0.00346f
+/* 2026-12-11 实车三点示教固化: INIT(折叠) -> PICK(前伸吸取) -> HOME/POST(抬起回缩) */
+#define ARM_INIT_Q1_DEFAULT      1.5580f  /* 89.27 deg, ee=(0.1339, 0.2803) m */
+#define ARM_INIT_Q2_DEFAULT      (-2.0519f) /* -117.57 deg */
 
-/* Taught "after grasping" pose, recorded 2026-11-24 20:1x:
- * q1=87.84 deg, q2=68.61 deg -> end effector (-121.6, +408.5) mm, r=426 mm.
- * The grasp sequence lifts from the pick pose to this one and holds it. */
 #define ARM_HOME_FIXED           1
-#define ARM_HOME_Q1_DEFAULT      1.25776f
-#define ARM_HOME_Q2_DEFAULT      1.41632f
+#define ARM_HOME_Q1_DEFAULT      1.3014f  /* 抓取后到达位 POST: 74.56 deg, ee=(0.2164, 0.4175) m */
+#define ARM_HOME_Q2_DEFAULT      (-0.7250f) /* -41.54 deg */
 
 #define ARM_PICK_FIXED           1
-/* keep this much clearance from the stretch limit when pre-checking a path [m] */
-/* tuned grasp timing: 0.4 s descent, 0.3 s dwell, 0.4 s lift */
-/* path duration per leg.  0.40 s gave 4.56 rad/s at the joints (552 rpm at the
-   motor); 0.60 s is exactly 2/3 of that speed -> ~3.0 rad/s (368 rpm). */
-/* 0.60 -> 0.90 s: another 1/3 slower (speed x 2/3 again, 4/9 of the
-   original 0.40 s setting -> ~2.0 rad/s at the joints, ~245 rpm). */
-#define ARM_CYCLE_T_S            0.90f
-#define ARM_CYCLE_DWELL_MS       300
+/* 贝塞尔抓取节拍: 慢速调试期单段 1.20 s，下探末段提前开吸盘，落点 0 ms 无停顿直接连贯起抬 */
+#define ARM_CYCLE_T_S            3.00f   /* 只在不给 T 且算不出距离时兜底 */
+/* ★ 按行程自动定时: T = 路径长 / 额定速度.
+   固定 T 时, 行程长的那一段速度就高、需要的力矩也大
+   (实测: 从 INIT 走 400mm 力矩 4.15 N.m, 从 POST 走 250mm 只有 2.65). */
+#define ARM_HOST_SPEED_MAX       1.50f   /* 上位机可控末端速度上限 [m/s] */
+#define ARM_PATH_V_NOM           0.80f   /* 大箱子极限稳态甜点速度 [m/s] (空载 tau1<=18Nm, 留足带箱余量) */
+#define ARM_PATH_T_MIN           0.60f
+#define ARM_PATH_T_MAX           0.90f
+#define ARM_CYCLE_DWELL_MS       0
+/* 放下: 到底先保持吸合 80ms 等 J1 追平使箱底与地面平行, 再断吸喷气 100ms, 总驻留 180ms */
+#define ARM_PLACE_DWELL_MS       180u
+#define ARM_PLACE_SETTLE_MS      80u      /* 到底先吸住稳平 80 ms, 再切喷气放箱 */
+#define ARM_PLACE_BLOW_LEAD_M    0.000f   /* 取消空中提前 4mm 撒手(避免 J1 滞后歪着把箱子摔地上) */
 
-/* extra travel past the taught pick pose, straight down (-Z), done inside the
-   same approach curve (no separate slow pressing stage) */
-#define ARM_PICK_PRESS_DEFAULT   0.010f
+/* 相对示教抓取点额外下压 15 mm(比原先 5 mm 多压 1 cm)，融在同段下探贝塞尔里连贯到位 */
+/* 强制下压深度: 15 mm 会把 PD 顶到力矩上限(实测震车), 改 3 mm;
+   真正的接触力由下面的 ARM_ERR_CLAMP 兜底。 */
+#define ARM_PICK_PRESS_DEFAULT   0.0015f
 #define ARM_REACH_MARGIN         0.005f   /* only guard the curve interior; the taught pick point itself is at 98% of the reach */
-#define ARM_PICK_Q1_DEFAULT      0.61671f
-#define ARM_PICK_Q2_DEFAULT      0.46541f
+/* ============================================================================
+ * 【抓取方式 B：小箱子 (SMALL)】—— 独立参数区
+ *
+ * 与大箱子(BIG)的关系：
+ *   初始位    : **相同**  (用 ARM_INIT_Q1/Q2_DEFAULT)
+ *   抓取后位 : **相同**  (用 ARM_HOME_Q1/Q2_DEFAULT)
+ *   底座伸出 : **相同**  (ARM_BASE_X_PICK_M)
+ *   底座回位 : **相同**  (ARM_BASE_X_POST_M)
+ *   抓取位    : **不同**  <-- 下面这两个就是唯一差异
+ *
+ * ⚠️ 小箱子的抓取位还未标定，目前先写成与大箱子相同，
+ *    标定后只需改这两个数(不需要动任何其他代码)。
+ * ========================================================================== */
+/* ---- 下面四项: 小箱子**独立**参数(与大箱子不同) ---- */
+#define ARM_SMALL_BASE_X_PICK_M  0.2300f    /* 2026-12-20 新标定小箱子抓取底座 X (留 10mm 避开 ±12rad 钳位) */
+#define ARM_SMALL_BASE_X_PLACE_M 0.1618f    /* 原小箱子放下底座 X (不变) */
+/* ★ 预抬升(仅小箱子): 到底后先**竖直只抬 8 mm**、用 0.8 s 慢慢脱开箱面,
+   然后才走原来的贝塞尔回抓取后位. 理由: 吸盘朝向 = q1+q2, 抬一点就歪一点,
+   先慢慢抬 8 mm(歪 ~13°)让真空吸牢, 避免一下子抬高把箱子带歪. */
+/* ★ 小箱子操作全走**关节空间**(不用逆解) -> 彻底避开奇点冲过头.
+   抬升只转肩关节 q1(肘角不变): 台高 12.8 mm 时吸盘只歪 4.3°(纯垂直抬要歪 18.5°). */
+/* ★ 【J2 硬限位】机构没有限位柱, 用软件代替:
+   吸住物体后(抬起开始), J2 角度严格限在 [MIN, MAX] 内, 超出就钳住.
+   默认: 允许到抓取后位(-0.725), 再往折叠方向多 0.025 就停; 另一边到抓取位(-0.031)再往上 0.031 就停. */
+#define ARM_SMALL_Q2_MIN         (-0.750f)
+#define ARM_SMALL_Q2_MAX         (0.000f)
+/* ★ 小箱子必须走**关节空间**(1): 它的抓取位 r=205mm, 离内死点(203mm)只有 2mm,
+   逆解在那里会放大 4~10 倍 -> J2 跟不上 -> flt=8. 大箱子 r=266mm 安全, 不受影响. */
+#define ARM_SMALL_JOINT_MODE     1u
+#define ARM_SMALL_DESCEND_T      5.00f      /* 4.0->5.0: 放慢, 降低所需力矩 -> 不卡 */
+#define ARM_SMALL_LIFT_T        1.50f   /* 只转 q1 抬起耗时 */
+#define ARM_SMALL_BACK_T         4.00f      /* 3.0->4.0 */
+/* ★ 不需要显式停顿: 小箱子现在也是**两段独立轨迹**(POST->抓取位, 抓取位->POST),
+   每段五次曲线两端速度都归零 -> 底部自然停一下, 和大箱子完全一样. */
+#define ARM_SMALL_PICK_HOLD_MS   0u
+#define ARM_SMALL_SPEED_SCALE    4.30f     /* 小箱子极限稳态甜点档 */
+#define ARM_SMALL_JOINT_VMAX     3.15f     /* 小箱子关节空间单轴额定角速度 [rad/s] (误差压至 <17°) */
+#define ARM_SMALL_T_MIN_S        0.40f
+#define ARM_SMALL_T_MAX_S        1.10f     /* 小箱子单段最大时长 [s] */
+#define ARM_SMALL_LIFT_DQ1       0.450f     /* 抬起量: 二次贝塞尔峰值约为控制点的一半, 0.45 -> 实际抬 ~34mm */
+#define ARM_SMALL_LIFT_T_S       2.00f      /* 1.5->2.0 */
+#define ARM_SMALL_DESCEND_T_S    5.00f      /* 2.2->5.0: J2 要转 2rad, 放慢后电机才跟得上 */
+#define ARM_SMALL_PRELIFT_M      0.008f
+#define ARM_SMALL_PRELIFT_T_S    0.80f
+#define ARM_SMALL_T_DEFAULT        2.40f     /* 小箱子每段时长: 比自动值(1.42s)慢一倍, 跟随误差小 */
+#define ARM_SMALL_PICK_H          0.10f     /* TODO: 小箱子的控制点抬高 [m]    (大箱子 = 0.10) */
+#define ARM_SMALL_PICK_PRESS      0.0000f     /* 小箱子取消下压: 直接到位, 不多走也不回弹 */
+
+/* ---- 下面是小箱子的抓取位(两个关节角, 待标定) ---- */
+#define ARM_SMALL_PICK_Q1        (-0.8823f) /* 2026-12-20 新标定小箱子抓取位: -50.55 deg, ee=(0.2812,-0.4050) */
+#define ARM_SMALL_PICK_Q2        (-0.2770f) /* 2026-12-20 新标定小箱子抓取位: -15.87 deg */
+#define ARM_SMALL_PLACE_Q1       (0.3250f)  /* 原小箱子放下位(保持不变): ee=(199,48) */
+#define ARM_SMALL_PLACE_Q2       (0.1266f)  /* 原小箱子放下位(保持不变) */
+/* 底座回位: 两种箱子**相同**，共用 ARM_BASE_X_POST_M (8 mm) */
+
+/* 动作顺序：
+ *   大箱子: 底座先伸出 -> 机械臂下探(见相位 20)
+ *   小箱子: **机械臂先运动到位 -> 底座再动**(=1)
+ */
+#define ARM_SMALL_ARM_FIRST      0u   /* 0 = 底座先伸出(同大箱子, 已验证); 1 = 臂先座后 */
+
+/* ---- 小箱子的轨迹规划(贝塞尔 + 弧长 S 曲线) ----
+ * 几何: 一条二次贝塞尔曲线, 从抓取后位下去穿过吸取点再回到抓取后位;
+ * 时间: **对整条路径做弧长参数化 + 五次 S 曲线速度**, 所以
+ *       在吸取点速度不为 0 -> 不会“到底停一下再抬”.
+ * 对照: 大箱子仍用原来的"两段独立曲线", 一行不改. */
+#define ARM_SMALL_VPLAN_ENABLE   0u   /* 0 = 小箱子用和大箱子完全相同的两段式机制(已验证); 1 = 用我写的弧长规划(尚未验证) */
+#define ARM_SMALL_VPLAN_N        65u      /* 弧长表采样点数 */
+#define ARM_SMALL_VPLAN_SPEED    0.20f    /* 额定末端速度 m/s(与大箱子一致) */
+
+#define ARM_PICK_Q1_DEFAULT      (-0.3683f) /* 抓取位 PICK: -21.10 deg, ee=(0.3873, -0.2599) m */
+#define ARM_PICK_Q2_DEFAULT      (-0.7761f) /* -44.47 deg */
+
+/* 大箱子第 2 层放下位(2026-12-20 实车示教): 其它流程/速度/落稳喷气完全同地面放下, 仅放下位姿不同 */
+#define ARM_BIG_PLACE_L2_Q1       (0.7569f)  /* +43.37 deg, ee=(0.3144, +0.1061) m, q1+q2=-65.95 deg */
+#define ARM_BIG_PLACE_L2_Q2       (-1.9078f) /* -109.31 deg */
+#define ARM_BIG_PLACE_L2_BASE_X_M 0.2205f    /* 相对车尾零点: POST(8.0mm) + 实测212.5mm */
+
+/* 配合底座 X 轴(M3, via MSG_TOPIC_GANTRY_CMD)联动目标 [m] */
+#define ARM_BASE_X_INIT_M        0.0080f   /* 初始位: 车尾让 8 mm, 别停在极限上(会一直顶) */
+/* 实测: 底座从车尾零点最多走到 264 mm(灵足 ±12.57 rad 协议限幅), 289 mm 出去会被钳住.
+   抓取位改到实际可达的 264 mm。 */
+#define ARM_BASE_X_PICK_M        0.2400f   /* 0.264 -> 0.240: RS-05 限幅 ±12rad 实际只能到 243mm, 264 永远到不了 */
+#define ARM_BASE_X_POST_M        0.0080f   /* 抓取后回车尾也让 8 mm, 同上 */
+/* 机械臂抬到 POST 进入 HOLD 后, 再等这么久才让底座回缩(先让臂和箱子稳住) */
+/* 机械臂抬到 POST 后底座立即回缩(不再等待): 用户要求动作连贯.
+   底座现在是 S 曲线 + 100 Hz 发帧, 起步冲击已经很小; 若仍看到臂被带得晃,
+   把这个值改成 100~300 即可重新插入一段缓冲。 */
+#define ARM_BASE_RETRACT_DELAY_MS 0u      /* 机械臂抬升末段已提前启动底座回缩, 到达后零停顿衔接 */
+#define ARM_BASE_ARRIVE_M         0.095f  /* 底座距目标 < 95mm(~0.18s 收尾期)即平滑启动臂下探, 消除座停→臂动割裂感 */
+#define ARM_PLACE_BASE_WAIT_MS    4000u    /* 兜底超时: 到位信号一直没来也要开始下探 */
+
+/* ---- 遥控器双拨杆一键抓/放 ----
+   约定(与上楼梯/龙门架一致): 左拨杆 = Switch[1], 右拨杆 = Switch[0]; 上=1 中=2 下=3;
+   组合写作 (左, 右)。已占用: 楼梯 (2,2)/(1,1), 龙门架 (3,1)/(3,2)。
+   本模块用:
+       (1,2) 左上 + 右中, 按住 800 ms  => 抓取
+       (1,3) 左上 + 右下, 按住 800 ms  => 放下
+   离开组合才允许再次触发。 */
+#define ARM_RC_COMBO_ENABLE       1u
+/* 1 = 上电两台电机都在线后, 自动标定 + 进 JOINT 锁住当前姿态.
+   不开的话必须先用 SWD 发 SET_CALIBRATED/SET_MODE, 否则遥控组合
+   永远不会生效(它要求 s_enabled && s_calibrated). */
+#define ARM_AUTO_ENABLE_AT_BOOT   1u
+#define ARM_RC_HOLD_MS            800u
+/* 1 = 上电/使能后必须先把拨杆移出组合位一次, 才允许触发.
+   否则拨杆停在组合位上时, 一使能就会立刻反复抓/放(实测过). */
+#define ARM_RC_ARM_NEED_CLEAR     1u
+#define ARM_RC_GRASP_L            1u    /* 抓取: 左拨杆 */
+#define ARM_RC_GRASP_R            2u    /* 抓取: 右拨杆 */
+#define ARM_RC_PLACE_L            1u    /* 放下: 左拨杆 */
+#define ARM_RC_PLACE_R            3u    /* 放下: 右拨杆 */
+
+/* ---- 小箱子的两组组合(与大箱子/ 龙门架/ 楼梯都不冲突) ---- */
+#define ARM_RC_SGRASP_L           2u    /* 小箱抓取: 左中 */
+#define ARM_RC_SGRASP_R           1u    /* 小箱抓取: 右上 */
+#define ARM_RC_SPLACE_L           2u    /* 小箱放下: 左中 */
+#define ARM_RC_SPLACE_R           3u    /* 小箱放下: 右下 */
 
 #define ARM_PAYLOAD_MP_DEFAULT   0.0f
 #define ARM_PAYLOAD_LP_DEFAULT   0.147f   /* = L2: the grasped object sits at the end effector */
 
 /* Bezier primitives: end-effector speed / time bounds */
-#define ARM_BZ_SPEED_DEFAULT     0.15f
+#define ARM_BZ_SPEED_DEFAULT     0.55f
 /* lower bound of a Bezier's duration: it used to be 0.8 s, which silently
    overrode any shorter explicit T (the 0.5 s phases could never happen) */
-#define ARM_BZ_TMIN              0.30f
+#define ARM_BZ_TMIN              0.25f
 #define ARM_BZ_TMAX              8.0f
 #define ARM_HOLD_VMAX            0.10f
 
-/* vacuum (pneumatic) output; 0 = placeholder (flag only) */
-#define ARM_VACUUM_PIN_ENABLE    0
-#define ARM_VACUUM_GPIO_PORT     GPIOC
-#define ARM_VACUUM_GPIO_PIN      GPIO_PIN_0
+/* vacuum (pneumatic) output: PE3 经 relay_task (RELAY_OUT_PE13->GPIO_PIN_3) 驱动机械臂吸盘继电器 */
+#define ARM_VACUUM_PIN_ENABLE    1
+/* 1 = 同步 PE2(喷气) 继电器(suck_io 模块) */
+#define ARM_SUCK_SYNC_ENABLE     1
+#define ARM_VACUUM_GPIO_PORT     GPIOE
+#define ARM_VACUUM_GPIO_PIN      GPIO_PIN_3
 #define ARM_VACUUM_ACTIVE_HIGH   1
 
 /* states */
@@ -415,6 +555,29 @@ void Arm_Plan_Move(float __sx, float __sy, float __ex, float __ey, float __T, fl
    Bezier curves.  __h = control-point rise [m], __dwell_ms = suction dwell,
    __speed = path speed [m/s], __T = explicit duration [s] (0 = derive). */
 void Arm_Cycle_Grasp(float __h, float __dwell_ms, float __speed, float __T);
+
+/**
+ * @brief 放下序列(37): 底座先移到抓取位 -> 机械臂下放(保持吸取) -> 到底切"喷气"(继电器断开)
+ *        -> 机械臂抬起(继续喷气) -> 抬到位后继电器停止、底座回位 -> HOLD
+ * @param __dwell_ms 到底后停留多久再开始抬(<=0 用默认)
+ * @param __speed    贝塞尔末端速度(<=0 用默认)
+ * @param __T        每段时长 s(<=0 用 ARM_CYCLE_T_S)
+ */
+void Arm_Cycle_Place(float __dwell_ms, float __speed, float __T);
+
+/**
+ * @brief 大箱子第 2 层放下序列(41): 流程与 Arm_Cycle_Place 完全相同, 仅放下位改为第 2 层
+ */
+void Arm_Cycle_Place_L2(float __dwell_ms, float __speed, float __T);
+
+/**
+ * @brief 【抓取方式 B：小箱子】初始位与抓取后位同 BIG，只有抓取位不同
+ * @note 独立实现，不共享 BIG 的任何一行逻辑
+ */
+void Arm_Cycle_Grasp_Small(float __h, float __dwell_ms, float __speed, float __T);
+
+/** @brief 【抓取方式 B：小箱子】放下：机械臂先到位，底座再动 */
+void Arm_Cycle_Place_Small(float __dwell_ms, float __speed, float __T);
 
 /* drive back to the taught initial state (joint space: that pose is at the
    stretch limit, a Cartesian path into it is rejected by the reach check) */

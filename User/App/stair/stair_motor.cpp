@@ -28,7 +28,11 @@ static Stair_Leg_Data_t s_data[STAIR_LEG_N];
 
 static float    s_zero[STAIR_LEG_N];        /* 上电 0 点的绝对角 [rad] */
 static float    s_target[STAIR_LEG_N];      /* 目标:上电 0 点起算 [rad] */
-static float    s_ramp[STAIR_LEG_N];        /* 斜坡后的实际下发目标 [rad] */
+static float    s_ramp[STAIR_LEG_N];        /* 斜坡/二阶规划后的实际下发目标 [rad] */
+static float    s_ramp_v[STAIR_LEG_N];      /* 二阶平滑规划速度状态 [rad/s] */
+static float    s_trap_vmax = STAIR_TRAP_VMAX_DEFAULT;
+static float    s_trap_amax = STAIR_TRAP_AMAX_DEFAULT;
+static float    s_pitch_trim_rad = 0.0f;    /* 预留 IMU 俯仰微调 [rad](STAIR_IMU_PITCH_LEVEL_EN==0 时为 0) */
 static uint32_t s_rx_ms[STAIR_LEG_N];       /* 最近一次收到反馈的时刻(在线判定) */
 static uint32_t s_inpos_ms[STAIR_LEG_N];    /* 到位条件累计时间(去抖) */
 
@@ -141,6 +145,76 @@ static float Clamp_Float(float __v, float __lo, float __hi)
     return __v;
 }
 
+#if STAIR_MOTOR_TRAP_EN
+/* 二阶梯形平滑轨迹步进(速度 + 加速度双受限,抑制 RS-05 启停电流尖峰) */
+static void Stair_Step_Trap_1D(float *__q, float *__v, float __tgt,
+                               float __vmax, float __amax, float __dt_s)
+{
+    const float q   = *__q;
+    const float v   = *__v;
+    const float err = __tgt - q;
+    const float ae  = fabsf(err);
+    const float av  = fabsf(v);
+    float d;
+    float d_stop;
+    float acc;
+    float v_new;
+    float q_new;
+
+    if ((__dt_s <= 0.0f) || (__vmax <= 0.0f) || (__amax <= 0.0f))
+    {
+        return;
+    }
+
+    if ((ae <= 0.002f) && (av <= (__amax * __dt_s * 1.5f)))
+    {
+        *__q = __tgt;
+        *__v = 0.0f;
+        return;
+    }
+
+    d = (err >= 0.0f) ? 1.0f : -1.0f;
+    d_stop = (v * v) / (2.0f * __amax);
+
+    if (((v * err) > 0.0f) && (ae <= (d_stop + 0.5f * __amax * __dt_s * __dt_s)))
+    {
+        const float denom = (2.0f * ae > 1e-4f) ? (2.0f * ae) : 1e-4f;
+        acc = -((v * v) / denom) * ((v >= 0.0f) ? 1.0f : -1.0f);
+        acc = Clamp_Float(acc, -__amax * 1.2f, __amax * 1.2f);
+    }
+    else if ((v * err) < 0.0f)
+    {
+        acc = d * __amax;
+    }
+    else
+    {
+        const float v_des = d * __vmax;
+        const float dv    = v_des - v;
+        if (fabsf(dv) <= (__amax * __dt_s))
+        {
+            acc = dv / __dt_s;
+        }
+        else
+        {
+            acc = (dv > 0.0f) ? __amax : -__amax;
+        }
+    }
+
+    v_new = Clamp_Float(v + acc * __dt_s, -__vmax, __vmax);
+    q_new = q + 0.5f * (v + v_new) * __dt_s;
+
+    if ((((__tgt - q) * (__tgt - q_new)) <= 0.0f) && (fabsf(v_new) <= (__amax * __dt_s * 1.6f)))
+    {
+        *__q = __tgt;
+        *__v = 0.0f;
+        return;
+    }
+
+    *__q = q_new;
+    *__v = v_new;
+}
+#endif
+
 static float Gain_Kp(void)
 {
     if (s_gain_mode == 1u) { return STAIR_GAIN_STEP_KP; }    /* 上台阶 */
@@ -215,6 +289,11 @@ void Stair_Motor_Init(void)
     memset(s_rx_ms, 0, sizeof(s_rx_ms));
     memset(s_inpos_ms, 0, sizeof(s_inpos_ms));
     memset(s_ramp, 0, sizeof(s_ramp));
+    memset(s_ramp_v, 0, sizeof(s_ramp_v));
+
+    s_trap_vmax = STAIR_TRAP_VMAX_DEFAULT;
+    s_trap_amax = STAIR_TRAP_AMAX_DEFAULT;
+    s_pitch_trim_rad = 0.0f;
 
     s_enabled = false;
     s_gain_mode = 0u;
@@ -497,11 +576,18 @@ void Stair_Motor_Task(void)
            导致驱动器过流保护(现象:一使能就猛冲、冲完就失能)。 */
         if ((d->Zero_Valid) && (fabsf(s_ramp[i] - pos_rel) > STAIR_RAMP_SYNC_RAD))
         {
-            s_ramp[i] = pos_rel;
+            s_ramp[i]   = pos_rel;
+            s_ramp_v[i] = 0.0f;
         }
 
-        /* ③.5 目标斜坡:按固定角速度逼近目标 ⇒ 起步/到位柔和,转速可控
-           (STAIR_TARGET_RAMP_RAD_S = 0 时下面的 if 恒假,等于关闭) */
+        /* ③.5 目标平滑规划:
+           STAIR_MOTOR_TRAP_EN == 1 → 二阶梯形规划(限速 + 限加速度);
+           STAIR_MOTOR_TRAP_EN == 0 → 原版一阶固定斜坡 STAIR_TARGET_RAMP_RAD_S。 */
+#if STAIR_MOTOR_TRAP_EN
+        Stair_Step_Trap_1D(&s_ramp[i], &s_ramp_v[i], tgt,
+                           s_trap_vmax, s_trap_amax, (float)dt_ms * 0.001f);
+        tgt = s_ramp[i];
+#else
         if (STAIR_TARGET_RAMP_RAD_S > 0.0f)
         {
             const float step = STAIR_TARGET_RAMP_RAD_S * ((float)dt_ms / 1000.0f);
@@ -518,6 +604,17 @@ void Stair_Motor_Task(void)
             }
             tgt = s_ramp[i];
         }
+#endif
+
+#if STAIR_IMU_PITCH_LEVEL_EN
+        /* 预留 IMU 俯仰闭环微调:ID1/2 后腿减、ID3/4 前腿加(按各腿正负方向叠加) */
+        {
+            const float leg_sign = ((i == 0u) || (i == 2u)) ? 1.0f : -1.0f;
+            const float p_sign   = (i < 2u) ? -1.0f : 1.0f;
+            tgt = Clamp_Float(tgt + leg_sign * p_sign * s_pitch_trim_rad,
+                              -STAIR_POS_LIMIT_RAD, STAIR_POS_LIMIT_RAD);
+        }
+#endif
 
         /* ③.8 堵转检测(★ 解决"某台卡住 → 一直满电流 → 发热 → 过温保护"):
            判据:已使能 + 有零点 + 误差 > STAIR_STALL_ERR_RAD + 角速度 < STAIR_STALL_W_RAD_S,
@@ -735,6 +832,63 @@ bool Stair_Motor_All_In_Position(void)
         }
     }
     return true;
+}
+
+bool Stair_Motor_All_In_Position_Tol(float __pos_tol_rad, float __w_tol_rad_s)
+{
+    uint8_t i;
+
+    for (i = 0u; i < STAIR_LEG_N; i++)
+    {
+        if ((!s_data[i].Online) || (!s_data[i].Zero_Valid))
+        {
+            return false;
+        }
+        if ((fabsf(s_data[i].Pos - s_target[i]) > __pos_tol_rad) ||
+            (fabsf(s_ramp[i] - s_target[i]) > 0.05f) ||
+            (fabsf(s_data[i].W) > __w_tol_rad_s))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Stair_Motor_Set_Trap_Limits(float __vmax_rad_s, float __amax_rad_s2)
+{
+    if (__vmax_rad_s > 0.5f)  { s_trap_vmax = __vmax_rad_s; }
+    if (__amax_rad_s2 > 5.0f) { s_trap_amax = __amax_rad_s2; }
+}
+
+void Stair_Motor_Sync_Descent_Start(void)
+{
+    float   sum_mag = 0.0f;
+    float   mean_mag;
+    uint8_t i;
+
+    for (i = 0u; i < STAIR_LEG_N; i++)
+    {
+        sum_mag += fabsf(s_ramp[i]);
+    }
+    mean_mag = sum_mag * 0.25f;
+
+    /* 保持 ID1(+)/ID2(-)/ID3(+)/ID4(-) 方向符号,四腿起点高度统一并清零初速 */
+    for (i = 0u; i < STAIR_LEG_N; i++)
+    {
+        const float leg_sign = ((i == 0u) || (i == 2u)) ? 1.0f : -1.0f;
+        s_ramp[i]   = leg_sign * mean_mag;
+        s_ramp_v[i] = 0.0f;
+    }
+}
+
+void Stair_Motor_Set_Pitch_Trim(float __trim_rad)
+{
+#if STAIR_IMU_PITCH_LEVEL_EN
+    s_pitch_trim_rad = Clamp_Float(__trim_rad, -STAIR_IMU_PITCH_TRIM_MAX, STAIR_IMU_PITCH_TRIM_MAX);
+#else
+    (void)__trim_rad;
+    s_pitch_trim_rad = 0.0f;
+#endif
 }
 
 bool Stair_Motor_All_Ready(void)

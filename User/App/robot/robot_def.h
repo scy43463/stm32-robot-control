@@ -34,7 +34,7 @@
 #define MOTOR_TASK_PRIORITY     osPriorityHigh
 #define MOTOR_TASK_STACK        2048u
 
-//机器人高层任务:500Hz —— 读遥控/视觉,给各子系统发参考值
+//机器人高层任务:500Hz —— 读遥控/视觉,给各子系统发参考值(整机共存含 Gantry/Arm 500Hz 调度)
 #define ROBOT_TASK_PERIOD_MS    2u
 #define ROBOT_TASK_PRIORITY     osPriorityNormal
 #define ROBOT_TASK_STACK        2048u
@@ -121,10 +121,10 @@
 #define PROBE_TASK_PRIORITY     osPriorityHigh
 #define PROBE_TASK_STACK        2048u
 
-/* ---- 上装综合模式(机械臂 + 龙门架并行运行, 总线物理隔离:
- *   arm    = RS485(USART2, J1/J2 6014) + FDCAN2(J3 RS-05)
- *   gantry = FDCAN3(M1 Z轴 0~0.21m + M2 翻转 360° + M3 底座X轴 0~0.30m) ---- */
-#define ROBOT_UPPER_BODY_ONLY   1       /* 1 = 同时启动 arm + gantry(上位机视觉统一米制坐标控上装) */
+/* ---- 上装综合单测模式(0 = 整机全共存: 遥控底盘 + 上楼梯 + 龙门架 + 夹爪PE9 + 机械臂) ---- */
+#define ROBOT_UPPER_BODY_ONLY   0       /* 0 = 整机共存模式; 1 = 仅上装单测 */
+#define ROBOT_HAVE_GANTRY       1       /* 整机模式下启用龙门架三轴(FDCAN3) + 夹爪(PE9) */
+#define ROBOT_HAVE_ARM          1       /* 整机模式下启用机械臂(USART2 RS485 J1/J2) */
 
 /* ---- ARM (2x Unitree 6014 on RS485 + RS-05 on CAN2) ----
    1 = only the arm task runs (no chassis / gimbal / highRise / DJI motors). */

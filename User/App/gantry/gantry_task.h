@@ -37,31 +37,87 @@ extern "C" {
 #define GANTRY_FLIP_DIR_DEFAULT     (-1.0f)
 #define GANTRY_X_DIR_DEFAULT        (-1.0f)
 #define GANTRY_FLIP_ZERO_FIXED      1u      /* 1=翻转轴用电机硬件零点(0 rad),防上电姿态漂移破坏重力相位 */
-#define GANTRY_X_ZERO_FIXED         1u      /* 1=底座X轴用居中硬件零点(车尾 m3=+7.80 -> X=0) */
-#define GANTRY_X_ZERO_OFFSET_RAD    7.80f   /* 车尾安全零点对应的 M3 硬件编码器角 [rad] */
+#define GANTRY_X_ZERO_FIXED         0u      /* 0=上电自动以当前车尾初始位为 X=0(RS-05 断电丢多圈计数,固定+7.14会导致回退多走 2π 撞车尾) */
+#define GANTRY_X_ZERO_OFFSET_RAD    0.00f   /* 仅 GANTRY_X_ZERO_FIXED=1 时使用 */
 
 /* 默认软限位与安全互锁(机构侧 rad, 上电最下方为 0) */
 #define GANTRY_Z_MIN_DEFAULT        0.00f   /* 底部机械死点(实测负向 -0.14 rad 顶死) */
-#define GANTRY_Z_MAX_DEFAULT        21.00f  /* 实测 M1 至 22.0 rad(11.4 rad 电机角)全程顺滑 */
-#define GANTRY_Z_FLIP_SAFE_DEFAULT  14.00f  /* Z >= 该值才允许翻转(留足高度避免底部擦碰) */
-#define GANTRY_FLIP_MIN_DEFAULT     (-6.30f)/* 翻转轴可 360 deg 双向旋转 */
-#define GANTRY_FLIP_MAX_DEFAULT     6.30f
-#define GANTRY_FLIP_HOME_TOL        0.08f   /* 翻转回正容差 [rad],超出则禁止 Z 降入底部区 */
+#define GANTRY_Z_MAX_DEFAULT        21.60f  /* 实测 M1 至 22.0 rad 全程顺滑,覆盖 21.36 cm 满行程 */
+#define GANTRY_Z_FLIP_SAFE_DEFAULT  (-0.50f)/* 2026-12-10:Pick/Carry 工作角在 -53°~-24°,留 -0.50 防 Z=0 噪声误锁翻转 */
+#define GANTRY_FLIP_MIN_DEFAULT     (-3.15f)/* 防缠线:翻转软限位锁死 ±180°(严禁转 360°) */
+#define GANTRY_FLIP_MAX_DEFAULT     3.15f
+#define GANTRY_FLIP_HOME_TOL        0.08f   /* 翻转回正容差 [rad] */
+#define GANTRY_FLIP_NEVER_LIMP      1u      /* 1=M2 翻转轴永不泄力(OFF 态保持刚度+重力前馈,防下落卡死) */
+#define GANTRY_FLIP_OFF_HOLD_KP     45.0f   /* OFF 待机态 M2 保持刚度(与 HOLD 同刚度,不下沉) */
+#define GANTRY_FLIP_OFF_HOLD_KD     2.0f    /* OFF 待机态 M2 保持阻尼 */
+
+/* 2026-12-10/11 实车示教固化的 600g 箱子高速抓取/放下点位 */
+#define GANTRY_PICK_Z_RAD           0.5562f   /* 抓取位 Z (0.56 cm) */
+#define GANTRY_PICK_FL_RAD          (-0.5155f)/* 抓取位翻转角 (-29.53 deg) */
+#define GANTRY_CARRY_Z_RAD          19.0000f  /* 抬升搬运位 Z (19.0 cm, 距顶部机械死点留 ~2 cm 安全余量防顶死) */
+#define GANTRY_CARRY_FL_RAD         (-0.4275f)/* 搬运位翻转角 (-24.49 deg,含 +8° 600g 防下垂抬头补偿) */
+#define GANTRY_STAIR_STOW_Z_RAD     18.6113f  /* 上楼梯夹爪收起位 Z (18.61 cm, 2026-12-22 实车示教+3D防撞校核) */
+#define GANTRY_STAIR_STOW_FL_RAD    0.5236f   /* 上楼梯夹爪收起位翻转角 (+30.00 deg, 仿真核验: 避开台阶且保留前配重, 最大俯仰 7.8°) */
+#define GANTRY_DROP_Z_RAD           0.8500f   /* 放回轻放位 Z (0.85 cm) */
+#define GANTRY_GRIP_CLOSE_MS        300u      /* 气缸充气夹紧保底时间 [ms](420->300ms 提速且不滑箱) */
+#define GANTRY_GRIP_OPEN_MS         260u      /* 气缸张开释放等待时间 [ms](400->260ms) */
+
+/* 遥控器双拨杆组合控制夹爪抓取/放下(与上楼梯(2,2)/(1,1)、开车(2,1)、停车(2/3,3)零冲突)
+ *   左拨杆=S2(Switch[1]), 右拨杆=S1(Switch[0]); 上=1, 中=2, 下=3
+ *   (3, 1) 左下 + 右上 按住 500 ms => 自动抓取并抬升至搬运位保持
+ *   (3, 2) 左下 + 右中 按住 500 ms => 自动原路放回并松开夹爪(保持 HOLD 不泄力) */
+#define GANTRY_RC_COMBO_ENABLE      1u
+#define GANTRY_RC_HOLD_MS           500u
+#define GANTRY_RC_PICK_L            3u        /* 左下 */
+#define GANTRY_RC_PICK_R            1u        /* 右上 */
+#define GANTRY_RC_PLACE_L           3u        /* 左下 */
+#define GANTRY_RC_PLACE_R           2u        /* 右中 */
 #define GANTRY_X_MIN_DEFAULT        0.00f   /* 车尾安全零点(m3=+7.80, 距 +8.00 死点留 0.20 rad) */
 #define GANTRY_X_MAX_DEFAULT        14.80f  /* 车头无阻力安全限位(m3=-7.00, 距 15.89 硬限位留 1.09 rad) */
 
 /* 默认 MIT 增益(电机侧,温柔防冲击)与斜坡速度(电机侧 rad/s) */
-#define GANTRY_Z_KP_DEFAULT         22.0f
-#define GANTRY_Z_KD_DEFAULT         1.4f
-#define GANTRY_FLIP_KP_DEFAULT      18.0f
-#define GANTRY_FLIP_KD_DEFAULT      1.2f
-#define GANTRY_X_KP_DEFAULT         20.0f
-#define GANTRY_X_KD_DEFAULT         1.2f
+#define GANTRY_Z_KP_DEFAULT         60.0f   /* 50->60: 适配 32 rad/s 高速 Z 轴, 防误触发 M1_FOLLOW */
+#define GANTRY_Z_KD_DEFAULT         2.2f
+#define GANTRY_FLIP_KP_DEFAULT      45.0f   /* 提高翻转刚度,防抓重箱子时下垂 */
+#define GANTRY_FLIP_KD_DEFAULT      2.0f
+#define GANTRY_X_KP_DEFAULT         45.0f   /* 极限高速下提高底座刚度,防加减速触发 M3_FOLLOW */
+#define GANTRY_X_KD_DEFAULT         1.8f
 #define GANTRY_DAMP_Z_KD            0.01f   /* 纯重力补偿浮空模式阻尼(轻盈手感) */
 #define GANTRY_DAMP_FLIP_KD         0.02f
 #define GANTRY_DAMP_X_KD            0.05f   /* 底座 X 轴水平轻阻尼 */
-#define GANTRY_VMAX_DEFAULT         3.0f    /* 电机侧最大角速度 [rad/s] */
-#define GANTRY_AMAX_DEFAULT         8.0f    /* 电机侧最大角加速度 [rad/s^2] */
+#define GANTRY_VMAX_DEFAULT         16.0f   /* Flip 电机侧最大角速度 [rad/s] */
+#define GANTRY_AMAX_DEFAULT         80.0f   /* Flip 电机侧最大角加速度 [rad/s^2] */
+#define GANTRY_Z_VMAX_DEFAULT       13.0f   /* Z 轴实测 24V 物理满速 [rad/s](S04~S06 实测 M1 满速平台=13.0 rad/s, 设高只会拉大 ez_m 误报) */
+#define GANTRY_Z_AMAX_DEFAULT       90.0f   /* Z 轴快起加速度 [rad/s^2](满速 19cm ~0.85s, ez_m < 0.1 rad) */
+#define GANTRY_X_VMAX_DEFAULT       32.0f   /* 底座 X 轴极限竞速档 [rad/s] (RS-05 24V 上限 33) */
+#define GANTRY_X_AMAX_DEFAULT       180.0f  /* 底座 X 轴最大角加速度 [rad/s^2] */
+#define GANTRY_X_SMOOTH_N           25u     /* 500 Hz 下 50 ms S 曲线平滑窗口 */
+/* ---- ★ 上电自动回零(撞车尾机械限位) ----
+   为什么需要: RS-05 断电丢多圈计数, 而它的位置字段量程只有 ±12.57 rad(±2 圈),
+   本轴行程 14.8 rad(2.36 圈) 比量程还大 —— 所以"记住圈数"没法覆盖全行程。
+   做法: 进 HOLD 后先以低速朝车尾顶, 顶到机械限位(力矩上来且不动)就地置零。 */
+#define GANTRY_X_HOME_KP            10.0f   /* 回零专用刚度: 10 x 0.12rad = 1.2 N.m, 顶到限位不会砸 */
+#define GANTRY_X_HOME_ENABLE        1u      /* 1 = 进 HOLD 时自动回零 */
+#define GANTRY_X_HOME_VMAX          1.5f    /* 回零速度(电机侧 rad/s) */
+#define GANTRY_X_HOME_TAU_NM        0.55f   /* 备用判据(位置判据失效时用) */
+#define GANTRY_X_HOME_VEL_EPS       0.15f   /* 判"不动"的速度阈值 */
+#define GANTRY_X_HOME_HOLD_MS       250u    /* 连续不动这么久 -> 认为顶到限位 */
+#define GANTRY_X_HOME_LEAD_MAX     0.12f   /* 目标最多超前当前这么多: kp10 x 0.12 = 1.2 N.m 上限 */
+#define GANTRY_X_HOME_GRACE_MS     1000u   /* 回零完成后这段时间不判 X 的跟随/堵转故障 */
+#define GANTRY_X_HOME_RELAX_MS     450u    /* 顶到位后松力等回弹稳定, 再置零 */
+#define GANTRY_X_HOME_KICK_RAD     0.08f   /* 目标至少超前当前这么多, 保证起步能动(否则会被判成"已到位") */
+#define GANTRY_X_HOME_CRAWL_RAD_S  1.5f    /* 回零爬行速度(机构侧 rad/s): 只在轴真的动时才推进目标 */
+#define GANTRY_X_HOME_MOVE_EPS     0.0015f /* 一个周期内位置变化小于这个就算"停住了" */
+/* ★ 回零必须先真的走过这么多(机构 rad, 0.30 ≈ 6 mm)才允许判"到位"。
+   原因: 进 HOLD 那一刻轴本来就是静止的, 第一拍就满足"不动" -> 立刻置零在半路,
+   之后所有绝对位置都错, 底座会一直往前冲顶到底。 */
+#define GANTRY_X_HOME_MIN_TRAVEL   0.30f
+/* ★ 兜底: 回零超过这么久还没走够 MIN_TRAVEL -> 认定"本来就在安全死点",
+   直接完成回零(在当前位置置零). 否则"已经在死点"的情况会永远回零不完,
+   之后所有绝对位置指令都被忽略 -> 底座"没了". */
+#define GANTRY_X_HOME_MAX_MS       3000u
+#define GANTRY_X_AUTO_HOME_AT_BOOT 1u       /* 1 = 上电 M3 上线后立即自动回零并停在待命位, 不等到首次抓取 */
+#define GANTRY_X_BOOT_PARK_M       0.0080f  /* 上电回零完成后停靠位 [m] (与 ARM_BASE_X_INIT_M 一致) */
 
 /* 动力补偿默认参数(电机侧 SI, 适配 0~600g 抓取):
  *   tau_cmd = tau_g(q, m) + J(m)*a_ref + B*w_ref + Fc*tanh(w_ref/v0) + tau_dob
@@ -86,8 +142,8 @@ extern "C" {
 #define GANTRY_FRIC_VEPS_RAD_S      0.12f   /* tanh 库仑摩擦平滑过渡速度 [rad/s] */
 #define GANTRY_DOB_TAU_S            0.25f   /* 负载扰动观测器一阶时间常数 [s] */
 #define GANTRY_DOB_Z_MIN_NM         (-0.35f)
-#define GANTRY_DOB_Z_MAX_NM         0.95f   /* Z 轴未知负载观测上限(覆盖 0~600g) */
-#define GANTRY_DOB_FL_LIMIT_NM      0.65f   /* 翻转轴未知负载观测上限(覆盖 0~600g) */
+#define GANTRY_DOB_Z_MAX_NM         1.20f   /* Z 轴未知负载观测上限(覆盖 0~600g+) */
+#define GANTRY_DOB_FL_LIMIT_NM      1.20f   /* 翻转轴未知负载观测上限(防抓箱子下垂) */
 
 /* 默认重力补偿模型(电机侧 N·m, 2026-12-04 Z=17.5~18 实测自由落体 + 360° 浮空验证固化):
  *   Z 轴(M1, 1:2):   tau_z  = +0.96246 (上行 1.418 / 下行 0.507, 静摩擦 ±0.456)
@@ -100,12 +156,19 @@ extern "C" {
 #define GANTRY_FLIP_G0_DEFAULT      0.00000f
 
 /* 安全保护阈值(高敏感度防暴力堵转) */
-#define GANTRY_ONLINE_TIMEOUT_MS    500u
-#define GANTRY_ERR_LIMIT_RAD        0.30f   /* 电机侧跟随误差保护 [rad] (约 17 deg) */
-#define GANTRY_ERR_HOLD_MS          150u    /* 超误差持续时间 [ms] -> 立刻失能 */
-#define GANTRY_STALL_TAU_NM         4.20f   /* 电机侧力矩堵转保护 [N·m] */
+#define GANTRY_ONLINE_TIMEOUT_MS    60u    /* 500->60: 电机一停就立刻停发, 否则 200Hz 下 32 帧就能把 TEC 顶到 256 -> bus-off */
+
+
+#define GANTRY_ERR_LIMIT_RAD        1.20f   /* Z/Flip 电机侧跟随误差保护 [rad] */
+#define GANTRY_ERR_HOLD_MS          300u    /* 超误差持续时间 [ms] -> 立刻失能 */
+#define GANTRY_STALL_TAU_NM         4.20f   /* Z/Flip 电机侧力矩堵转保护 [N·m](3.80 在高速起抬段误报) */
 #define GANTRY_STALL_VEL_RAD_S      0.25f   /* 且转速低于该值判为顶死/堵转 */
-#define GANTRY_STALL_HOLD_MS        120u    /* 堵转持续时间 [ms] -> 立刻失能 */
+#define GANTRY_STALL_HOLD_MS        120u    /* Z/Flip 堵转持续时间 [ms] -> 立刻失能 */
+/* 底座 X 轴(M3)高敏防卡死专用阈值: 正常平推仅 0.2~0.6 N·m, 碰死点/阻挡 50 ms 内立刻卸力 */
+#define GANTRY_X_ERR_LIMIT_RAD      0.50f   /* 0.80 太松: 顶到死点也不报故障, 一直使劲往前顶 */   /* 0.45rad=9mm 太紧, 正常加速段就会误判堵转 */   /* 约 0.9 cm 跟随误差即判定卡阻 */
+#define GANTRY_X_STALL_TAU_NM       1.80f   /* 电机侧堵转力矩阈值 [N·m] */
+#define GANTRY_X_STALL_VEL_RAD_S    0.40f   /* 速度低于此值且超力矩即判顶死 */
+#define GANTRY_X_STALL_HOLD_MS      50u     /* 50 ms 极速卸力保护 */
 #define GANTRY_MOTOR_POS_BOUND      12.20f  /* 灵足协议 ±12.57 rad 防溢出边界 */
 #define GANTRY_INPOS_TOL_RAD        0.04f   /* 到位判定容差(机构侧) */
 #define GANTRY_INPOS_HOLD_MS        150u
@@ -165,6 +228,10 @@ typedef enum
     GANTRY_CMD_SET_X_GAINS   = 21u,/* p0=x_kp, p1=x_kd, p2=damp_x_kd */
     GANTRY_CMD_SCAN_ID       = 22u,/* OFF 态扫描 ID p0..p1(主动上报探查未知电机 ID) */
     GANTRY_CMD_SET_POSE_M    = 23u,/* 米制快捷坐标指令: p0=z_m[0..0.21], p1=flip_rad, p2=x_m[0..0.30], p3=payload_kg */
+    GANTRY_CMD_SET_GRIPPER   = 24u,/* 夹爪继电器(PE9): p0>=0.5 闭合夹紧, p0<0.5 张开 */
+    GANTRY_CMD_AUTO_PICK     = 25u,/* 启动一键自动抓取序列(同遥控器 (3,1) 组合) */
+    GANTRY_CMD_AUTO_PLACE    = 26u,/* 启动一键自动放下序列(同遥控器 (3,2) 组合) */
+    GANTRY_CMD_STAIR_STOW    = 27u,/* 上楼梯防撞收起夹爪(Z=18.61cm, Flip=+62.4deg) */
 } Gantry_Cmd_e;
 
 /**
@@ -173,8 +240,9 @@ typedef enum
 typedef struct
 {
     uint8_t mode;       /* 0=OFF, 1=HOLD(位置+动力补偿), 2=DAMP(纯重力浮空), 3=CLEAR_FLT */
-    uint8_t flags;      /* bit0=更新 Z, bit1=更新 Flip, bit2=更新 X, bit3=更新 payload_kg (0=全更新) */
-    uint8_t _pad[2];
+    uint8_t flags;      /* bit0=Z, bit1=Flip, bit2=X, bit3=payload_kg, bit4=gripper (0=全更新) */
+    uint8_t gripper;    /* 0=张开(PE9 断开), 1=闭合夹紧(PE9 吸合) */
+    uint8_t _pad;
     float   z_m;        /* 夹爪高度 [m] (0.000 ~ 0.210) */
     float   flip_rad;   /* 夹爪翻转角 [rad] */
     float   x_m;        /* 机械臂底座 X 坐标 [m] (0.000 ~ 0.300, 车尾=0 -> 车头=0.30) */

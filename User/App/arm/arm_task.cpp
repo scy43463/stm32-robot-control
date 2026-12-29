@@ -1,4 +1,4 @@
-﻿/* ============================================================================
+/* ============================================================================
  * arm_task.cpp - 2R arm on 2x Unitree IM6014 (RS485) + RS-05 (CAN2)
  *
  * Why this file exists / what it mirrors:
@@ -25,14 +25,21 @@
 #include "arm_task.h"
 
 #include "arm_kin.h"
+#include "dev_remote.h"
+#include "suck/suck_io.h"
+#include "gantry/gantry_task.h"   /* 只为 Gantry_Coord_Feedback_t 类型; 数据走 msg_center 主题 */   /* PE2/PE3 吸盘继电器(原 USART10 引脚) */   /* 遥控器双拨杆组合: 一键抓/放 */
 #include "robot_def.h"
+
 
 #include "bsp_fdcan.h"
 #include "bsp_timestamp.h"
 #include "bsp_uart.h"
 #include "crc32.h"
+#include "crc_ccitt.h"
 #include "error_task.h"
 #include "motor_LZ.h"
+#include "msg_center.h"
+#include "relay/relay_task.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -69,6 +76,8 @@ volatile uint32_t g_lab_state   = 0u;
 volatile uint32_t g_lab_fault   = 0u;
 volatile uint32_t g_lab_flags   = 0u;
 volatile uint32_t g_lab_ms      = 0u;
+volatile uint32_t g_lab_scan_mask = 0u; /* bit i = 6014 ID i 回帧(bit16=USART2, bit17=USART3) */
+volatile uint32_t g_lab_raw_rx    = 0u; /* Ys_Callback 累计触发次数 */
 
 /* trajectory recorder: 500 Hz samples of q/q_ref/tau/ff, read back over SWD */
 volatile uint32_t g_lab_log_on    = 0u;
@@ -82,12 +91,61 @@ volatile float    g_lab_log_buf[256u * 8u] = {0.0f};
  * ========================================================================== */
 namespace
 {
+/* 吸盘/喷气输出同步(定义在本文件 6.55 节): 抓取->吸气, 放下到底->喷气 */
+static void Sync_Suck_Output(void);
+static uint8_t s_suck_manual = 0u;    /* 1 = 主机用 SET_SUCK 手动指定 PE2/PE3, 不让 s_vacuum 覆盖 */
+
+/* ---- 【抓取方式 B：小箱子】专用状态 ----
+ * 小箱子和大箱子只差"抓取位", 其余全相同.
+ * 为了**不改大箱子任何一行**, 这里采用:
+ *   进入小箱子流程时把 s_rec_pick_* 临时换成小箱子的值并保存原值,
+ *   流程结束(相位 7 完成)名把原值还回去.
+ * 大箱子流程不会触发这个标志, 行为完全不变. */
+static float   s_small_save_q1 = 0.0f;
+static float   s_small_save_q2 = 0.0f;
+static uint8_t s_small_restore  = 0u;
+/* 当前动作的底座目标(用于相位 20 的"到位判定");
+   默认 = 大箱子的伸出距离, 小箱子流程临时改成它自己的, 结束后还原. */
+static float   s_base_pick_target = ARM_BASE_X_PICK_M;
+
+/* ---- 小箱子轨迹规划器(贝塞尔 + 弧长 S 曲线) ---- */
+static float    s_vp_p0x = 0.0f, s_vp_p0y = 0.0f;   /* 起点 = 终点(抓取后位) */
+static float    s_vp_cx  = 0.0f, s_vp_cy  = 0.0f;   /* 控制点(= 2*pick - P0) */
+static float    s_vp_len = 0.0f;                    /* 路径总长 [m] */
+static float    s_vp_T   = 2.0f;                    /* 总时长 [s] */
+static uint32_t s_vp_t0_ms = 0u;
+/* 小箱子预抬升(相位 33) */
+/* 小箱子连续轨迹(相位 34): 4 个关节路点 + 累计归一化弧长 */
+static float    s_cj_w[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+static float    s_cj_cum[4]  = {0.0f, 0.33f, 0.66f, 1.0f};
+static uint8_t  s_cj_n       = 2u;
+static uint8_t  s_cj_quad    = 0u;   /* 1 = 用二次贝塞尔(抬起段), 消掉拐角 */   /* 本段有几个路点(2=下探段, 3=抬升回位段) */
+static float    s_cj_T       = 8.5f;
+static uint32_t s_cj_t0_ms   = 0u;
+static uint8_t  s_cj_relay_done = 0u;
+static uint8_t  s_cj_holding     = 0u;   /* 1 = 正在抓取点停顿 */
+static uint32_t s_cj_hold_until  = 0u;
+
+/* 小箱子关节空间运动(旧) */
+static float    s_js_a1 = 0.0f, s_js_a2 = 0.0f;   /* 起点关节 */
+static float    s_js_b1 = 0.0f, s_js_b2 = 0.0f;   /* 终点关节 */
+static float    s_js_T  = 2.0f;
+static uint32_t s_js_t0_ms = 0u;
+
+/* ★ 【抬起时 J2 单向限位】: q2 只能减小(末端上升), 不能增大.
+   依据: 固定 q1 时 q2 -0.031 -> -0.30 使末端 y 从 104 升到 141 mm; q2 增大则下降. */
+static uint8_t  s_j2_up_only  = 0u;   /* 1 = 已吸住物体, J2 只允许往上 */
+static float    s_q2_up_floor = 0.0f; /* q2 不得大于这个值 */
+static float    s_pre_x0 = 0.0f, s_pre_y0 = 0.0f;
+static uint32_t s_pre_t0_ms = 0u;
+static float    s_vp_tab[ARM_SMALL_VPLAN_N];        /* 累计弧长表 */
+
 constexpr float ARM_DT_NOMINAL       = (float)ARM_TASK_PERIOD_MS * 1.0e-3f;
 constexpr uint32_t ARM_ONLINE_US     = 200000u;   /* 200 ms feedback watchdog */
 constexpr uint8_t  ARM_CMD_QUEUE_SIZE = 8u;
 constexpr float ARM_LIMIT_MARGIN     = 0.15f;     /* fault only beyond this */
-constexpr float ARM_STALL_TAU        = 11.0f;
-constexpr uint32_t ARM_STALL_MS      = 300u;
+constexpr float ARM_STALL_TAU        = 8.5f;      /* 高敏防卡死: 原 11.0 -> 8.5 N·m */
+constexpr uint32_t ARM_STALL_MS      = 120u;      /* 原 300 -> 120 ms 快速卸力 */
 
 /* 6014 protocol constants */
 constexpr float YS_RATIO     = 38.0f / 3.0f;
@@ -140,6 +198,15 @@ enum Arm_Cmd_Type : uint8_t
     ARM_CMD_PLAN_MOVE,        /* 34: Bezier move given start xy, end xy and duration */
     ARM_CMD_SET_Q1_LOCK,      /* 35: hold J1 still, let only J2 follow the trajectory */
     ARM_CMD_SET_Q2_LOCK,      /* 36: hold J2 still, let only J1 follow the trajectory */
+    ARM_CMD_CYCLE_PLACE,      /* 37: 放下: 底座先到抓取位 -> 下放(保持吸取) -> 到底切喷气 -> 抬起 -> 底座回位 */
+    ARM_CMD_SET_SUCK,         /* 38: 直接设 PE2(吸气)/PE3(喷气), **不动 PE13**; u8: 0=停 1=吸 2=喷 */
+    /* ---- 抓取方式注册 ----
+     * 33 = CYCLE_GRASP      : **大箱子**(BIG) —— 当前唯一实现, 代码不再改动.
+     * 39 = CYCLE_GRASP_SMALL: 小箱子(SMALL) —— 预留, 未实现(现在直接拒绝).
+     * 两者完全隔离: 小箱子实现时新增一个 Arm_Cycle_Grasp_Small(), 不碰 BIG 的任何一行. */
+    ARM_CMD_CYCLE_GRASP_SMALL,/* 39: 小箱子抓取 */
+    ARM_CMD_CYCLE_PLACE_SMALL,/* 40: 小箱子放下 */
+    ARM_CMD_CYCLE_PLACE_L2,   /* 41: 大箱子第 2 层放下 */
 };
 
 struct Arm_Cmd
@@ -196,6 +263,7 @@ bool s_inited      = false;
 bool s_zero_valid  = false;
 bool s_calibrated  = false;
 bool s_enabled     = false;
+uint8_t s_boot_en_done = 0u;   /* 上电自动使能只做一次 */
 bool s_online1     = false;
 bool s_online2     = false;
 bool s_vacuum      = false;
@@ -235,6 +303,25 @@ float s_ik_q1 = 0.0f, s_ik_q2 = 0.0f;
 /* bezier / pick state */
 uint8_t  s_bz_phase = 0u;     /* 1 descend, 2 dwell, 3 ascend, 4 goto, 5 press */
 uint32_t s_bz_t0 = 0u;
+uint32_t s_bz_t0_us = 0u;          /* 贝塞尔插值用 µs 起点: ms 计时在 2 ms 节拍下会让 dq_ref 抖 ±50% */
+uint8_t  s_base_post_pending = 0u;
+uint8_t  s_place_mode = 0u;
+float    s_pick_h     = 0.10f;
+uint32_t s_fb_seq     = 0u;      /* GANTRY_FB 主题的 seq */
+float    s_fb_x_m     = 0.0f;    /* 上一次收到的底座 X 实际位置 [m] */
+uint8_t  s_fb_valid   = 0u;
+uint32_t s_fb_ms      = 0u;      /* 最近一次收到 FB 的时刻 */  /* 本次序列用的控制点抬高 */
+/* 遥控器组合状态 */
+uint8_t  s_rc_prev_l   = 0u;
+uint8_t  s_rc_prev_r   = 0u;
+uint32_t s_rc_since_ms = 0u;
+uint8_t  s_rc_fired    = 0u;
+uint8_t  s_rc_armed    = 0u;   /* 1 = 已武装(拨杆动过一下), 允许触发 */
+uint8_t  s_rc_seen     = 0u;   /* 1 = 已经读到过第一帧拨杆 */   /* 1 = 当前这轮是"放下": 下放保持吸取, 到底切喷气, 抬起后停 */
+uint32_t s_place_wait_ms = 0u;/* 等底座伸到抓取位的计时 */
+uint32_t s_off1_ms = 0u;      /* 连续失联起点(0=在线) */
+uint32_t s_off2_ms = 0u; /* 1 = 机械臂已到 POST, 等稳定后再发底座回缩 */
+uint32_t s_base_post_ms = 0u;
 float    s_bz_T = 1.0f;
 float    s_bz_p0x = 0.0f, s_bz_p0y = 0.0f;
 float    s_bz_cx = 0.0f,  s_bz_cy = 0.0f;
@@ -276,7 +363,7 @@ float    s_damp_kp = ARM_DAMP_KP;        /* DAMP stiffness, J1 (0 = pure gravity
 float    s_damp_kd = ARM_DAMP_KD;
 float    s_damp_kp2 = ARM_DAMP_KP2;      /* DAMP stiffness, J2 (separate: it is much lighter) */
 float    s_damp_kd2 = ARM_DAMP_KD2;
-float    s_bz_vj_max = 4.5f;             /* bezier joint speed clamp [rad/s] */
+float    s_bz_vj_max = 6.8f;             /* bezier joint speed clamp [rad/s] (raised for high-speed host control) */
 
 uint32_t s_last_us = 0u;
 uint32_t s_init_ms = 0u;
@@ -410,10 +497,27 @@ void Ys_Parse(const uint8_t *__buf, uint16_t __n)
     fb->frames++;
 }
 
+/* 自动识别 485 端口(USART2 / USART3 均为 4 Mbps RS485):收到有效 6014 回帧即锁定该口 */
+UART_HandleTypeDef *s_ys_uart = nullptr;
+
 void Ys_Callback(UART_HandleTypeDef *__h, uint8_t *__buf, uint16_t __n)
 {
-    (void)__h;
+    g_lab_raw_rx++;
+    if ((__n >= YS_RECV_LEN) && (__buf[0] == 0xFCu) && (__buf[1] == 0xEEu) &&
+        (crc32_mpeg2(&__buf[2], 20u) == Rd_U32(&__buf[22])))
+    {
+        const uint8_t rid = (uint8_t)(__buf[2] & 0x0Fu);
+        g_lab_scan_mask |= (1u << rid);
+        if (__h == &huart2)      { g_lab_scan_mask |= (1u << 16u); }
+        else if (__h == &huart3) { g_lab_scan_mask |= (1u << 17u); }
+    }
+    const uint32_t f1_before = s_ys1.frames;
+    const uint32_t f2_before = s_ys2.frames;
     Ys_Parse(__buf, __n);
+    if ((s_ys_uart == nullptr) && ((s_ys1.frames != f1_before) || (s_ys2.frames != f2_before)))
+    {
+        s_ys_uart = __h;
+    }
 }
 
 void Ys_Send(uint8_t __id, float __pos, float __kp, float __kd, float __tff, uint8_t __foc)
@@ -445,7 +549,27 @@ void Ys_Send(uint8_t __id, float __pos, float __kp, float __kd, float __tff, uin
     b[18] = (uint8_t)((crc >> 16) & 0xFF);
     b[19] = (uint8_t)((crc >> 24) & 0xFF);
 
-    (void)UART_Transmit_Data(&huart2, b, YS_SEND_LEN);
+    if (s_ys_uart != nullptr)
+    {
+        (void)UART_Transmit_Data(s_ys_uart, b, YS_SEND_LEN);
+    }
+    else
+    {
+        /* 未锁定时只在 USART2 / USART3 上发纯净 IM6014 (20B CRC32) 询帧, 扫 ID 0..7 */
+        static uint8_t s_scan_step = 0u;
+        const uint8_t  step        = s_scan_step;
+        s_scan_step                = (uint8_t)((s_scan_step + 1u) & 0x0Fu);
+
+        const uint8_t scan_id      = (uint8_t)(step & 0x07u);
+        UART_HandleTypeDef *h      = ((step >> 3u) & 1u) ? &huart3 : &huart2;
+        b[2] = (uint8_t)(scan_id & 0x0Fu); /* IM6014: STATUS=0, TIMEOUT=0 */
+        const uint32_t scrc = crc32_mpeg2(b, 16u);
+        b[16] = (uint8_t)(scrc & 0xFF);
+        b[17] = (uint8_t)((scrc >> 8) & 0xFF);
+        b[18] = (uint8_t)((scrc >> 16) & 0xFF);
+        b[19] = (uint8_t)((scrc >> 24) & 0xFF);
+        (void)UART_Transmit_Data(h, b, YS_SEND_LEN);
+    }
 }
 
 /* ==========================================================================
@@ -646,12 +770,13 @@ void Bz_Start(uint8_t __phase, float __p0x, float __p0y, float __cx, float __cy,
         const float dx = __p1x - __p0x;
         const float dy = __p1y - __p0y;
         const float len = sqrtf((dx * dx) + (dy * dy));
-        const float spd = (__v > 0.005f) ? Clamp_F(__v, 0.02f, 0.60f) : ARM_BZ_SPEED_DEFAULT;
+        const float spd = (__v > 0.005f) ? Clamp_F(__v, 0.02f, ARM_HOST_SPEED_MAX) : ARM_BZ_SPEED_DEFAULT;
         s_bz_T = Clamp_F(len / spd, ARM_BZ_TMIN, ARM_BZ_TMAX);
     }
 
     s_bz_phase = __phase;
     s_bz_t0 = Now_Ms();
+    s_bz_t0_us = Timestamp_Get_Us32();
 }
 
 /* Does the quadratic curve A -> C -> E stay inside the reachable workspace?
@@ -745,12 +870,35 @@ bool Plan_Control_Point(float __sx, float __sy, float __ex, float __ey,
     return false;
 }
 
+/* 通过 msg_center 仅联动底座 X 轴(flags=0x04),不跨层读写 gantry 全局变量 */
+void Publish_Base_X(float __x_m)
+{
+    Gantry_Coord_Cmd_t cmd{};
+    static_assert(sizeof(cmd) <= MSG_SLOT_SIZE, "Gantry_Coord_Cmd_t exceeds MSG_SLOT_SIZE");
+    cmd.mode  = 1u;     /* HOLD */
+    cmd.flags = 0x04u;  /* 仅更新底座 X 轴 */
+    cmd.x_m   = __x_m;
+    (void)Msg_Publish(MSG_TOPIC_GANTRY_CMD, &cmd, (uint16_t)sizeof(cmd));
+}
+
+/* 通过 msg_center 通知末端舵机翻转/归零, 不直接依赖任何具体舵机驱动(彻底解耦) */
+void Publish_End_Servo(Enum_Msg_End_Servo_Action __action)
+{
+    Msg_End_Servo_Cmd_t cmd{};
+    static_assert(sizeof(cmd) <= MSG_SLOT_SIZE, "Msg_End_Servo_Cmd_t exceeds MSG_SLOT_SIZE");
+    cmd.action  = (uint8_t)__action;
+    cmd.id      = 255u; /* 默认/广播 */
+    cmd.time_ms = 0u;   /* 使用驱动默认极速 */
+    (void)Msg_Publish(MSG_TOPIC_END_SERVO, &cmd, (uint16_t)sizeof(cmd));
+}
+
 /* Set up the approach Bezier from the CURRENT pose to the taught pick pose and
    hand control to the Bezier state machine (phase 8 -> 6 -> 7 -> HOLD).
    Shared by GRASP_LIFT and CYCLE_GRASP.  Returns false if the motion would be
    geometrically impossible (then nothing is started). */
 bool Begin_Grasp_Approach(float __h, float __speed, float __T)
 {
+    s_base_post_pending = 0u;
     Struct_Arm_2R_Pose pose{};
     s_kin.FK(s_q1, s_q2, &pose);
 
@@ -775,7 +923,16 @@ bool Begin_Grasp_Approach(float __h, float __speed, float __T)
        q2, which is noisy around 0 and used to pick the q2<0 branch that the
        limits then reject): IK_Best tries both and prefers the one closest to the
        current pose that stays inside the limits. */
-    const Struct_Arm_2R_IK ik_best = s_kin.IK_Best(pick_x, pick_y, s_q1, s_q2);
+    /* ★ 抓取路径的肘部分支必须跟"示教吸取点"同号, 不能按"离当前位姿最近"选:
+       初始状态 q2 常常正好在 0 附近, 两个解一样近, IK_Best 会挑到 q2<0 的镜像分支,
+       整条路径反向绕基座扫过去(实测扫到 y=-10 mm 然后卡死)。 */
+    int8_t elbow = Elbow_For_Sign(s_rec_pick_valid ? s_rec_pick_q2 : s_q2);
+    Struct_Arm_2R_IK ik_best = s_kin.IK(pick_x, pick_y, elbow);
+    if (!(ik_best.reachable && ik_best.limit_ok))
+    {
+        /* 示教分支不可达(比如吸取点太靠边界)才退回"最近分支" */
+        ik_best = s_kin.IK_Best(pick_x, pick_y, s_q1, s_q2);
+    }
 
     s_pick_gx   = pick_x;
     s_pick_gy   = pick_y;
@@ -786,8 +943,24 @@ bool Begin_Grasp_Approach(float __h, float __speed, float __T)
     s_pt_lift_y = s_home_y;
 
     /* clamp the control-point height so both curves stay reachable */
+    /* ★ 按起点到吸取点的距离算时长 (不给 T 时):
+       保证不同起点都是同一个端速度 -> 同一个力矩水平. */
+    float T_use = __T;
+    if (T_use <= 0.0f)
+    {
+        const float d_app = sqrtf(((pick_x - pose.x) * (pick_x - pose.x)) +
+                                  ((pick_y - pose.y) * (pick_y - pose.y)));
+        const float v_nom = (__speed > 0.02f) ? Clamp_F(__speed, 0.05f, ARM_HOST_SPEED_MAX) : ARM_PATH_V_NOM;
+        T_use = Clamp_F(d_app / v_nom, ARM_PATH_T_MIN, ARM_PATH_T_MAX);
+        s_lift_T = T_use;                 /* 抬升段也用同一个时长 */
+    }
+
     const float h_app  = Clamp_H_AbovePick(pick_x, pick_y, pose.x, pose.y, __h, ik_best.elbow, false);
-    const float h_lift = Clamp_H_AbovePick(pick_x, pick_y, s_home_x, s_home_y, __h, ik_best.elbow, true);
+    /* ★ 抬升段控制点取中位高度(>=__h, 仍经 Clamp_H_AbovePick 保证可达):
+       原 __h=0.10m 时控制点距起点 0.10m 距终点 0.62m(6:1 不对称), 导致末段甩速 4.2 rad/s、
+       J1 滞后 20° 并在 POST 位 -5.1 N·m 急刹回弹; 对称化后峰值速度减半、惯性冲击降为 1/4 */
+    const float h_sym  = (s_home_y > pick_y) ? fmaxf(__h, 0.50f * (s_home_y - pick_y)) : __h;
+    const float h_lift = Clamp_H_AbovePick(pick_x, pick_y, s_home_x, s_home_y, h_sym, ik_best.elbow, true);
     s_grasp_h = h_lift;
 
     /* The approach ends ARM_PICK_PRESS_DEFAULT *below* the taught pick pose and
@@ -812,15 +985,18 @@ bool Begin_Grasp_Approach(float __h, float __speed, float __T)
                 ccx = pick_x;
                 ccy = pick_y + h_app;
             }
-            Bz_Start(8u, pose.x, pose.y, ccx, ccy, pick_x, down_y, __speed, __T);
+            Bz_Start(8u, pose.x, pose.y, ccx, ccy, pick_x, down_y, __speed, T_use);
         }
     }
     else
     {
         s_app_h = 0.0f;
+        if (s_place_mode == 0u) { s_vacuum = true; }   /* 已经贴住(距离<20mm)时: 抓取吸合, 放下不要再开 */
         Bz_Start(6u, pick_x, down_y, pick_x, down_y + h_lift, s_home_x, s_home_y,
                  __speed, __T);
     }
+    /* 同步指令底座 X 轴前伸至抓取位 */
+    Publish_Base_X(ARM_BASE_X_PICK_M);
     return true;
 }
 
@@ -837,6 +1013,7 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
 
     case ARM_CMD_SET_JOINT:
         if (!s_calibrated) { Fault_Set(ARM_FAULT_NOT_CALIB); break; }
+
         if ((s_state == ARM_STATE_DAMP) || (s_state == ARM_STATE_OFF) ||
             (s_state == ARM_STATE_HOLD))
         {
@@ -1032,14 +1209,18 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
         break;
     }
 
+    case ARM_CMD_SET_SUCK:
+        /* 直接点 PE2/PE3 两路阀,  不碰 PE13(PE13 仍由 s_vacuum 控制) */
+        s_suck_manual = 1u;
+        Suck_Set_Mode(__cmd.u8);
+        break;
+
     case ARM_CMD_SET_VACUUM:
+        s_suck_manual = 0u;
         s_vacuum = (__cmd.u8 != 0u);
 #if ARM_VACUUM_PIN_ENABLE
-        {
-            const GPIO_PinState lvl =
-                (s_vacuum == (ARM_VACUUM_ACTIVE_HIGH != 0u)) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-            HAL_GPIO_WritePin(ARM_VACUUM_GPIO_PORT, ARM_VACUUM_GPIO_PIN, lvl);
-        }
+        Relay_Set(RELAY_OUT_PE13, s_vacuum);   /* PE13 吸盘(原有) */
+        Sync_Suck_Output();               /* PE2/PE3 吸盘继电器(新, 同一状态) */
 #endif
         break;
 
@@ -1052,7 +1233,7 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
         const float h  = Clamp_F(__cmd.f[2], 0.01f, 0.20f);
         s_pick_dwell_ms = (uint32_t)Clamp_F(__cmd.f[3], 0.0f, 5000.0f);
         s_pick_press    = Clamp_F(__cmd.f[4], 0.0f, 0.030f);
-        s_pick_speed    = Clamp_F(__cmd.f[5], 0.0f, 0.60f);
+        s_pick_speed    = Clamp_F(__cmd.f[5], 0.0f, ARM_HOST_SPEED_MAX);
 
         Struct_Arm_2R_Pose pose{};
         s_kin.FK(s_q1, s_q2, &pose);
@@ -1084,7 +1265,7 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
         const float gx = Clamp_F(__cmd.f[0], -0.55f, 0.55f);
         const float gy = Clamp_F(__cmd.f[1], -0.35f, 0.60f);
         const float h  = Clamp_F(__cmd.f[2], 0.01f, 0.20f);
-        const float v  = Clamp_F(__cmd.f[3], 0.0f, 0.60f);
+        const float v  = Clamp_F(__cmd.f[3], 0.0f, ARM_HOST_SPEED_MAX);
         const float T  = __cmd.f[4];
 
         Struct_Arm_2R_Pose pose{};
@@ -1136,12 +1317,18 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
     {
         if (!s_calibrated || !s_enabled) { break; }
 
-        const float h     = Clamp_F(__cmd.f[0], 0.01f, 0.30f);
+        /* ★ 不给 h 时用 0.10 m, 和"放下"保持一致.
+           原来 Clamp_F(0, 0.01, 0.30) 会把遥控器触发 (f[0]=0) 钳成 0.01 m ——
+           控制点只抬高 1 cm, 曲线几乎贴着水平面横扫进吸取点, 落点速度大,
+           机械臂要出大力矩去跟/去停, 手感就是"抓取力矩很大". */
+        const float h     = (__cmd.f[0] > 0.0f) ? Clamp_F(__cmd.f[0], 0.01f, 0.30f) : 0.10f;
         /* 0 means "use the tuned default": 0.3 s dwell, 0.4 s per Bezier leg */
         const float dwell = (__cmd.f[1] > 0.0f) ? __cmd.f[1] : (float)ARM_CYCLE_DWELL_MS;
         s_pick_dwell_ms   = (uint32_t)Clamp_F(dwell, 0.0f, 5000.0f);
-        s_pick_speed      = Clamp_F(__cmd.f[2], 0.0f, 0.60f);
-        const float T     = (__cmd.f[3] > 0.0f) ? __cmd.f[3] : ARM_CYCLE_T_S;
+        s_pick_speed      = Clamp_F(__cmd.f[2], 0.0f, ARM_HOST_SPEED_MAX);
+        /* ★ 不给 T 时传 0 -> Begin_Grasp_Approach 里按行程自动定时(额定速度 ARM_PATH_V_NOM)
+           (原来这里填 ARM_CYCLE_T_S=3.0, 导致自动定时永远不生效, 抬升段被拉得很长) */
+        const float T     = (__cmd.f[3] > 0.0f) ? __cmd.f[3] : 0.0f;
         s_lift_T          = T;
 
         s_q1_ref = s_q1; s_q2_ref = s_q2;
@@ -1154,6 +1341,75 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
         break;
     }
 
+    case ARM_CMD_CYCLE_PLACE:
+    case ARM_CMD_CYCLE_PLACE_L2:
+    {
+        /* 放下(地面 / 第2层共用): ① 底座先伸到目标位并等它到位 ② 机械臂下放(保持吸取)
+           ③ 到底先稳平 100ms 再断吸喷气 120ms ④ 机械臂抬起(继续喷气) ⑤ 抬到 POST 底座回位 -> HOLD */
+        if (!s_calibrated || !s_enabled) { break; }
+
+        const bool is_l2 = (__cmd.type == ARM_CMD_CYCLE_PLACE_L2);
+        const float dwell = (__cmd.f[0] > 0.0f) ? __cmd.f[0] : (float)ARM_PLACE_DWELL_MS;
+        s_pick_dwell_ms   = (uint32_t)Clamp_F(dwell, 0.0f, 5000.0f);
+        s_pick_speed      = (__cmd.f[1] > 0.0f) ? Clamp_F(__cmd.f[1], 0.0f, ARM_HOST_SPEED_MAX) : 0.0f;
+        /* ★ 同上: 0 = 按行程自动定时 */
+        const float T     = (__cmd.f[2] > 0.0f) ? __cmd.f[2] : 0.0f;
+        s_lift_T          = T;
+
+        s_q1_ref = s_q1; s_q2_ref = s_q2;
+        s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+        s_int1 = 0.0f; s_int2 = 0.0f;
+
+        s_place_mode    = 1u;
+        s_suck_manual   = 0u;
+        /* 防小箱子中途异常未还原: 强制写定本次大箱子(地面或第2层)点位与参数 */
+        s_small_restore    = 0u;
+        s_rec_pick_q1      = is_l2 ? ARM_BIG_PLACE_L2_Q1       : ARM_PICK_Q1_DEFAULT;
+        s_rec_pick_q2      = is_l2 ? ARM_BIG_PLACE_L2_Q2       : ARM_PICK_Q2_DEFAULT;
+        s_pick_press       = ARM_PICK_PRESS_DEFAULT;
+        s_base_pick_target = is_l2 ? ARM_BIG_PLACE_L2_BASE_X_M : ARM_BASE_X_PICK_M;
+        s_pick_h        = 0.10f;
+        s_place_wait_ms = Now_Ms();
+        s_vacuum        = true;      /* 下放全程保持吸取 */
+        s_base_post_pending = 0u;
+        Publish_Base_X(s_base_pick_target);   /* 底座先伸出去 */
+
+        s_state    = ARM_STATE_BEZIER;
+        s_mode_req = ARM_MODE_BEZIER;
+        s_bz_phase = 20u;            /* 20 = 等底座到位 */
+        s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+        break;
+    }
+
+    case ARM_CMD_CYCLE_GRASP_SMALL:
+    {
+        /* 【抓取方式 B：小箱子 (SMALL)】
+         * 底座伸出距离、初始位、抬升后位姿全部与大箱子相同,
+         * 只有抓取位不同(见 ARM_SMALL_PICK_Q1/Q2). */
+        const float h     = (__cmd.f[0] > 0.0f) ? Clamp_F(__cmd.f[0], 0.01f, 0.30f) : ARM_SMALL_PICK_H;
+        const float dwell = (__cmd.f[1] > 0.0f) ? __cmd.f[1] : (float)ARM_CYCLE_DWELL_MS;
+        const float speed = Clamp_F(__cmd.f[2], 0.0f, ARM_HOST_SPEED_MAX);
+        const float T     = (__cmd.f[3] > 0.0f) ? __cmd.f[3] : 0.0f;
+
+        Arm_Cycle_Grasp_Small(h, dwell, speed, T);
+        break;
+    }
+
+    case ARM_CMD_CYCLE_PLACE_SMALL:
+    {
+        /* 【抓取方式 B：小箱子】放下 */
+        const float dwell = (__cmd.f[0] > 0.0f) ? __cmd.f[0] : (float)ARM_PLACE_DWELL_MS;
+        const float speed = Clamp_F(__cmd.f[1], 0.0f, ARM_HOST_SPEED_MAX);
+        const float T     = (__cmd.f[2] > 0.0f) ? __cmd.f[2] : 0.0f;
+        Arm_Cycle_Place_Small(dwell, speed, T);
+        break;
+    }
+
+    /* ==================================================================
+     * 【抓取方式 A：大箱子 (BIG)】实现位置
+     *   小箱子(SMALL)将来另写一个 case, 本块不动.
+     *   对应命令: 33 (CYCLE_GRASP)
+     * ================================================================== */
     case ARM_CMD_CYCLE_GRASP:
     {
         /* One grasp, starting from WHATEVER pose the arm is in:
@@ -1165,35 +1421,55 @@ void Handle_Cmd(const Arm_Cmd &__cmd)
            move used to cost ~0.5 s of every cycle for nothing.) */
         if (!s_calibrated || !s_enabled) { break; }
 
-        const float h     = Clamp_F(__cmd.f[0], 0.01f, 0.30f);
+        /* ★ 不给 h 时用 0.10 m, 和「放下」一致.
+           原来 Clamp_F(0, 0.01, 0.30) 会把遥控器触发 (f[0]=0) 钳成 0.01 m，
+           控制点只抬高 1 cm → 曲线几乎贴着水平面横扫进吸取点，
+           落点速度大、需要大力矩去跟去停。 */
+        const float h     = (__cmd.f[0] > 0.0f) ? Clamp_F(__cmd.f[0], 0.01f, 0.30f) : 0.10f;
         /* 0 = use the tuned default: 0.3 s dwell, 0.4 s per Bezier leg */
         const float dwell = (__cmd.f[1] > 0.0f) ? __cmd.f[1] : (float)ARM_CYCLE_DWELL_MS;
         s_pick_dwell_ms   = (uint32_t)Clamp_F(dwell, 0.0f, 5000.0f);
-        s_pick_speed      = Clamp_F(__cmd.f[2], 0.0f, 0.60f);
-        const float T     = (__cmd.f[3] > 0.0f) ? __cmd.f[3] : ARM_CYCLE_T_S;
+        s_pick_speed      = Clamp_F(__cmd.f[2], 0.0f, ARM_HOST_SPEED_MAX);
+        /* 0 = 按行程自动定时(与大箱子放下统一, 由 ARM_PATH_V_NOM/T_MIN/T_MAX 控制速度) */
+        const float T     = (__cmd.f[3] > 0.0f) ? __cmd.f[3] : 0.0f;
         s_lift_T          = T;
 
         s_q1_ref = s_q1; s_q2_ref = s_q2;
         s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
         s_int1 = 0.0f; s_int2 = 0.0f;
 
-        if (!Begin_Grasp_Approach(h, s_pick_speed, T))
-        {
-            s_ik_clamped = true;
-            break;
-        }
+        /* ★ 严格串行: 底座先伸到抓取位 -> 等它到位 -> 机械臂下探;
+           抬升走完(相位 7)才让底座回缩。 */
+        s_place_mode    = 0u;
+        s_suck_manual   = 0u;
+        /* 防小箱子中途异常未还原: 强制恢复大箱子点位与参数 */
+        s_small_restore    = 0u;
+        s_rec_pick_q1      = ARM_PICK_Q1_DEFAULT;
+        s_rec_pick_q2      = ARM_PICK_Q2_DEFAULT;
+        s_pick_press       = ARM_PICK_PRESS_DEFAULT;
+        s_base_pick_target = ARM_BASE_X_PICK_M;
+        s_vacuum        = true;      /* ★ 抓取: 从一开头就吸着, 全程不断(原来 false, 到 65% 才吸) */
+        s_pick_h        = h;
+        s_place_wait_ms = Now_Ms();
+        s_base_post_pending = 0u;
+        Publish_Base_X(ARM_BASE_X_PICK_M);
+
         s_state    = ARM_STATE_BEZIER;
         s_mode_req = ARM_MODE_BEZIER;
+        s_bz_phase = 20u;                 /* 20 = 等底座到位 */
+        s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
         break;
     }
 
     case ARM_CMD_GO_INIT:
         if (!s_enabled) { break; }
+        s_base_post_pending = 0u;
         /* joint space: the taught initial pose is at the stretch limit, so a
            Cartesian path into it would be rejected by the reach check */
         s_target_q1 = ARM_INIT_Q1_DEFAULT;
         s_target_q2 = ARM_INIT_Q2_DEFAULT;
         s_int1 = 0.0f; s_int2 = 0.0f;
+        Publish_Base_X(ARM_BASE_X_INIT_M);
         if (s_state != ARM_STATE_JOINT)
         {
             s_state = ARM_STATE_JOINT;
@@ -1334,6 +1610,125 @@ void Lab_Poll()
 }
 
 /* ==========================================================================
+ * 6.55 吸盘/喷气输出同步(PE2=吸气阀, PE3=喷气阀, 互斥)
+ *
+ *   抓取(s_vacuum=1)                  -> 吸气
+ *   放下且已经到底/抬起(s_place_mode)  -> 喷气
+ *   其它(待机/未动作)                  -> 两路都停
+ * ========================================================================== */
+static void Sync_Suck_Output(void)
+{
+#if ARM_SUCK_SYNC_ENABLE
+    if (s_suck_manual != 0u) { return; }   /* 主机手动控制中 */
+
+    /* 实车确认: 吸取 = PE13(Relay_Set, 由 s_vacuum 控制); 喷气 = PE2(本模块).
+       放下时: 到底那一刻 s_vacuum 变 0 -> PE13 停止吸取, 同时这里马上开喷气;
+       直到机械臂抬起完成(s_place_mode 清 0)才停喷气. */
+    if ((s_vacuum == 0u) && (s_place_mode != 0u))
+    {
+        Suck_Set_Mode(SUCK_MODE_BLOW);   /* PE2 = 1 */
+    }
+    else
+    {
+        Suck_Set_Mode(SUCK_MODE_OFF);    /* PE2 = 0 */
+    }
+#endif
+}
+
+/* ==========================================================================
+ * 6.6 遥控器双拨杆组合(一键抓取 / 一键放下)
+ * ========================================================================== */
+static void Arm_Process_Rc_Combo(uint32_t __now)
+{
+#if ARM_RC_COMBO_ENABLE
+    const Remote_Data_t *rc = Remote_Get();
+    uint8_t l = 0u;
+    uint8_t r = 0u;
+
+    /* 掉线时直接返回: 否则掉线那一帧拨杆读成 0, 会被当成"组合变化"→ 计时重置 →
+       重新按满 800 ms → 同一个组合每隔一两秒又触发一次(实测会自己一直抓/放). */
+    if ((rc == nullptr) || (!Remote_Is_Online()))
+    {
+        return;
+    }
+    r = rc->Switch[0];   /* 右拨杆 S1 */
+    l = rc->Switch[1];   /* 左拨杆 S2 */
+
+#if ARM_RC_ARM_NEED_CLEAR
+    /* 第一帧只记录, 不参与判断(避免上电瞬间把当前位置当成"变化") */
+    if (s_rc_seen == 0u)
+    {
+        s_rc_seen   = 1u;
+        s_rc_prev_l = l;
+        s_rc_prev_r = r;
+        return;
+    }
+
+    /* 没使能/没标定 -> 解除武装 */
+    if ((s_enabled == 0u) || (s_calibrated == 0u))
+    {
+        s_rc_armed  = 0u;
+        s_rc_prev_l = l;
+        s_rc_prev_r = r;
+        return;
+    }
+
+    /* 武装: 上电/使能之后, 拨杆只要"动过一下"就放行.
+       (原来要求必须先出现一个"非组合位", 如果拨杆一直停在组合位上就永远武装不了
+        -> 无论怎么按都没反应.) */
+    if (s_rc_armed == 0u)
+    {
+        if ((l != s_rc_prev_l) || (r != s_rc_prev_r))
+        {
+            s_rc_armed    = 1u;
+            s_rc_prev_l   = l;
+            s_rc_prev_r   = r;
+            s_rc_since_ms = __now;
+            s_rc_fired    = 1u;      /* 武装的这一拍不触发, 要再进一次组合位 */
+        }
+        return;
+    }
+#endif
+
+    if ((l != s_rc_prev_l) || (r != s_rc_prev_r))
+    {
+        s_rc_prev_l   = l;
+        s_rc_prev_r   = r;
+        s_rc_since_ms = __now;
+        s_rc_fired    = 0u;
+    }
+
+    if ((s_rc_fired == 0u) && (s_enabled != 0u) && (s_calibrated != 0u) &&
+        (s_state != ARM_STATE_BEZIER) &&
+        ((uint32_t)(__now - s_rc_since_ms) >= ARM_RC_HOLD_MS))
+    {
+        if ((l == ARM_RC_GRASP_L) && (r == ARM_RC_GRASP_R))
+        {
+            s_rc_fired = 1u;
+            Arm_Cycle_Grasp(0.0f, 0.0f, 0.0f, 0.0f);      /* 大箱子抓取 */
+        }
+        else if ((l == ARM_RC_PLACE_L) && (r == ARM_RC_PLACE_R))
+        {
+            s_rc_fired = 1u;
+            Arm_Cycle_Place(0.0f, 0.0f, 0.0f);             /* 大箱子放下 */
+        }
+        else if ((l == ARM_RC_SGRASP_L) && (r == ARM_RC_SGRASP_R))
+        {
+            s_rc_fired = 1u;
+            Arm_Cycle_Grasp_Small(0.0f, 0.0f, 0.0f, 0.0f); /* 小箱子抓取 */
+        }
+        else if ((l == ARM_RC_SPLACE_L) && (r == ARM_RC_SPLACE_R))
+        {
+            s_rc_fired = 1u;
+            Arm_Cycle_Place_Small(0.0f, 0.0f, 0.0f);       /* 小箱子放下 */
+        }
+    }
+#else
+    (void)__now;
+#endif
+}
+
+/* ==========================================================================
  * 7. feedback update / safety
  * ========================================================================== */
 void Update_Motors()
@@ -1378,8 +1773,21 @@ void Safety_Check()
         return;
     }
 
-    if (!s_online1) { Fault_Set(ARM_FAULT_M1_OFFLINE); return; }
-    if (!s_online2) { Fault_Set(ARM_FAULT_M2_OFFLINE); return; }
+    /* 掉线去抖: 连续失联超过 ARM_OFFLINE_DEBOUNCE_MS 才判死.
+       不做去抖时, 一拍 s_online 变假就把手臂力矩清零 -> 自由下落. */
+    if (!s_online1) { if (s_off1_ms == 0u) { s_off1_ms = Now_Ms(); } }
+    else            { s_off1_ms = 0u; }
+    if (!s_online2) { if (s_off2_ms == 0u) { s_off2_ms = Now_Ms(); } }
+    else            { s_off2_ms = 0u; }
+
+    if ((s_off1_ms != 0u) && Elapsed_Ms(s_off1_ms, ARM_OFFLINE_DEBOUNCE_MS))
+    {
+        Fault_Set(ARM_FAULT_M1_OFFLINE); return;
+    }
+    if ((s_off2_ms != 0u) && Elapsed_Ms(s_off2_ms, ARM_OFFLINE_DEBOUNCE_MS))
+    {
+        Fault_Set(ARM_FAULT_M2_OFFLINE); return;
+    }
 
     if (s_ys1.err != 0u) { Fault_Set(ARM_FAULT_M1_ERROR); return; }
     if (s_ys2.err != 0u) { Fault_Set(ARM_FAULT_M2_ERROR); return; }
@@ -1572,6 +1980,10 @@ void Send_Text()
     p = Put_Str(p, " v=");
     p = Put_U32(p, (uint32_t)s_ys1.volt2 / 2u); p = Put_Str(p, "/");
     p = Put_U32(p, (uint32_t)s_ys2.volt2 / 2u);
+    p = Put_Str(p, " rx=");
+    p = Put_U32(p, g_lab_raw_rx);
+    p = Put_Str(p, " m=");
+    p = Put_U32(p, g_lab_scan_mask);
     p = Put_Str(p, "\r\n");
 
     (void)HAL_UART_Transmit(&huart7, (uint8_t *)buf, (uint16_t)(p - buf), 20u);
@@ -1674,10 +2086,13 @@ extern "C" bool Arm_Init(void)
     memset(&s_pub, 0, sizeof(s_pub));
     Init_Config();
 
-    /* 26-byte frames from the shared 485 bus (both 6014 on USART2) */
+    /* 26-byte frames from the shared 485 bus (自动兼容 USART2 / USART3 两路 485 口) */
+    s_ys_uart = nullptr;
     USART_RX485_init_Ex(&huart2, YS_RECV_LEN, Ys_Callback);
+    USART_RX485_init_Ex(&huart3, YS_RECV_LEN, Ys_Callback);
 
-#if ARM_HAVE_J3
+#if ARM_HAVE_J3 && (ROBOT_ARM_ONLY || ROBOT_UPPER_BODY_ONLY)
+    /* 仅上装单测模式接管 CAN2;整机共存模式下 CAN2 归上楼梯四腿(stair_motor)使用 */
     s_j3.Init(&hfdcan2, (uint16_t)ARM_J3_ID, MOTOR_LZ_05, motor_T, Motor_Control_Freq_100HZ);
     s_j3.Set_Pos(0.0f); s_j3.Set_W(0.0f); s_j3.Set_T(0.0f);
     s_j3.Set_Kp(0.0f);  s_j3.Set_Kd(0.0f);
@@ -1779,7 +2194,218 @@ extern "C" void Arm_Plan_Move(float __sx, float __sy, float __ex, float __ey,
     (void)Push_Cmd(c);
 }
 
-extern "C" void Arm_Cycle_Grasp(float __h, float __dwell_ms, float __speed, float __T)
+extern "C" void Arm_Cycle_Place(float __dwell_ms, float __speed, float __T)
+{
+    Arm_Cmd c{}; c.type = ARM_CMD_CYCLE_PLACE;
+    c.f[0] = __dwell_ms; c.f[1] = __speed; c.f[2] = __T;
+    (void)Push_Cmd(c);
+}
+
+extern "C" void Arm_Cycle_Place_L2(float __dwell_ms, float __speed, float __T)
+{
+    Arm_Cmd c{}; c.type = ARM_CMD_CYCLE_PLACE_L2;
+    c.f[0] = __dwell_ms; c.f[1] = __speed; c.f[2] = __T;
+    (void)Push_Cmd(c);
+}
+
+/* ============================================================================
+ * 【抓取方式 B：小箱子 (SMALL)】实现
+ *
+ * 与大箱子(BIG)的差异：**只有抓取位不同**
+ *   初始位  : ARM_INIT_Q1/Q2_DEFAULT   (同 BIG)
+ *   抓取后位: ARM_HOME_Q1/Q2_DEFAULT   (同 BIG)
+ *   底座      : ARM_BASE_X_PICK_M / POST_M (同 BIG)
+ *   抓取位  : ARM_SMALL_PICK_Q1/Q2      (不同)
+ *
+ * 实现手法：
+ *   1) 保存当前的 s_rec_pick_q1/q2(它们存的是大箱子的抓取位);
+ *   2) 临时改成小箱子的抓取位, 设 s_small_restore=1;
+ *   3) 直接复用现有的下探/抬升状态机(相位 20 -> 8 -> 7),
+ *      它会读 s_rec_pick_*, 所以自动走小箱子的点;
+ *   4) 相位 7 完成时把原值还回去(见相位7完成处的 s_small_restore 分支).
+ *
+ * 这样抓大箱子的 case **一行都没动**。
+ * ========================================================================== */
+/* ============================================================================
+ * 小箱子轨迹规划器
+ *
+ *   几何 : P(t) = (1-t)^2*P0 + 2t(1-t)*C + t^2*P0      (P0 = 抓取后位)
+ *          C    = 2*PICK - P0   ⇒ P(0.5) = PICK 恰好穿过吸取点
+ *          t=0 下去, t=0.5 到吸取点, t=1 回到抓取后位
+ *
+ *   时间 : 对弧长 L 做五次 S 曲线:  L(τ) = LEN * (6τ^5 - 15τ^4 + 10τ^3)
+ *          τ=0.5(吸取点)时速度最大 -> 底部不停顿
+ * ========================================================================== */
+static bool VPlan_Start(float __pick_x, float __pick_y, float __h, float __T)
+{
+    /* P0 = 当前位姿(归一化到"抓取后位"的关节角对应的末端点) */
+    s_vp_p0x = 0.350f * cosf(ARM_HOME_Q1_DEFAULT) + 0.147f * cosf(ARM_HOME_Q1_DEFAULT + ARM_HOME_Q2_DEFAULT + 3.14159265f);
+    s_vp_p0y = 0.350f * sinf(ARM_HOME_Q1_DEFAULT) + 0.147f * sinf(ARM_HOME_Q1_DEFAULT + ARM_HOME_Q2_DEFAULT + 3.14159265f);
+
+    /* 控制点: 保证曲线穿过 (pick_x, pick_y - h*缩放)。
+       用 h 把吸取点往下压一点(下压量), 不改几何形状太多 */
+    float px = __pick_x;
+    float py = __pick_y;
+
+    /* ★ 避开内边界奇点: L1=0.350, L2=0.147 -> 最内圆 r_min=0.203 m.
+       小箱子手挖的抓取位恰好在 r=0.203(大臂小臂完全折叠), 逆解在那里判不可达 ->
+       机械臂冻结不动. 这里沿径向往外推 5 mm, 几何上几乎没区别. */
+    {
+        const float rmin = 0.203f + 0.005f;
+        const float rr   = sqrtf((px * px) + (py * py));
+        if ((rr > 1.0e-6f) && (rr < rmin))
+        {
+            const float s = rmin / rr;
+            px *= s;
+            py *= s;
+        }
+    }
+
+    s_vp_cx = 2.0f * px - s_vp_p0x;
+    s_vp_cy = 2.0f * py - s_vp_p0y;
+
+    /* 预采样弧长表 */
+    float cum = 0.0f;
+    s_vp_tab[0] = 0.0f;
+    float lx = s_vp_p0x, ly = s_vp_p0y;
+    for (uint32_t k = 1u; k < ARM_SMALL_VPLAN_N; k++)
+    {
+        const float t  = (float)k / (float)(ARM_SMALL_VPLAN_N - 1u);
+        const float um = 1.0f - t;
+        const float x  = (um * um * s_vp_p0x) + (2.0f * um * t * s_vp_cx) + (t * t * s_vp_p0x);
+        const float y  = (um * um * s_vp_p0y) + (2.0f * um * t * s_vp_cy) + (t * t * s_vp_p0y);
+        cum += sqrtf(((x - lx) * (x - lx)) + ((y - ly) * (y - ly)));
+        s_vp_tab[k] = cum;
+        lx = x; ly = y;
+    }
+    s_vp_len = cum;
+    if (s_vp_len < 0.01f) { return false; }
+
+    /* 总时长: 按额定速度算(S 曲线峰值速度约为平均的 1.875 倍) */
+    s_vp_T = (__T > 0.0f) ? __T : ((s_vp_len / ARM_SMALL_VPLAN_SPEED) * 1.875f);
+    s_vp_T = Clamp_F(s_vp_T, 1.2f, 6.0f);
+    s_vp_t0_ms = Now_Ms();
+    return true;
+}
+
+extern "C" void Arm_Cycle_Grasp_Small(float __h, float __dwell_ms, float __speed, float __T)
+{
+    if ((!s_calibrated) || (!s_enabled)) { return; }
+
+    /* 1) 保存大箱子的抓取位并换成小箱子的 */
+    s_small_save_q1 = s_rec_pick_q1;
+    s_small_save_q2 = s_rec_pick_q2;
+    s_rec_pick_q1   = ARM_SMALL_PICK_Q1;
+    s_rec_pick_q2   = ARM_SMALL_PICK_Q2;
+    s_small_restore = 1u;
+
+    s_pick_dwell_ms   = (uint32_t)Clamp_F((__dwell_ms > 0.0f) ? __dwell_ms : (float)ARM_CYCLE_DWELL_MS, 0.0f, 5000.0f);
+    s_pick_speed      = Clamp_F(__speed, 0.0f, ARM_HOST_SPEED_MAX);
+    /* ★ 小箱子: 动作时长放大 ARM_SMALL_T_SCALE 倍(慢一点 -> 跟随误差小 -> 不会报 M2 超差) */
+    s_lift_T          = (__T > 0.0f) ? __T : 0.0f;   /* 0 = 和大箱子一样自动定时 */
+    s_pick_press      = ARM_SMALL_PICK_PRESS;
+
+    s_q1_ref = s_q1; s_q2_ref = s_q2;
+    s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+    s_int1 = 0.0f; s_int2 = 0.0f;
+
+    s_place_mode    = 0u;
+    s_suck_manual   = 0u;
+    s_vacuum        = true;                 /* 抓取全程吸合 */
+    s_pick_h        = (__h > 0.0f) ? __h : ARM_SMALL_PICK_H;
+    s_place_wait_ms = Now_Ms();
+    /* ★ 底座回位延迟: 只有"臂先座后"(ARM_FIRST=1)时才等机械臂走完;
+       "底座先伸出"(=0, 同大箱子)时必须清 0, 否则下面立刻发一条"回 8mm"
+       把刚发的伸出目标覆盖掉 -> 底座压根不伸出/也回不到位. */
+    s_base_post_pending = (ARM_SMALL_ARM_FIRST != 0u) ? 1u : 0u;
+    s_base_post_ms  = Now_Ms();
+    s_base_pick_target = ARM_SMALL_BASE_X_PICK_M;
+
+    /* ★小箱子: **关节空间**下降(相位 34) -> 到位切吸 -> 只转肩关节抬起(相位 35) -> 贝塞尔回抓取后位
+       这样全程不经过逆解, 彻底避开奇点冲过头。 */
+    s_js_a1 = s_q1;  s_js_a2 = s_q2;
+    s_js_b1 = ARM_SMALL_PICK_Q1;
+    s_js_b2 = ARM_SMALL_PICK_Q2;
+    s_js_T  = ARM_SMALL_DESCEND_T_S;
+    s_js_t0_ms = Now_Ms();
+    s_state    = ARM_STATE_BEZIER;
+    s_mode_req = ARM_MODE_BEZIER;
+    /* 底座先伸出, 相位 20 等到位, 然后和大箱子一样走贝塞尔下探 */
+    Publish_Base_X(ARM_SMALL_BASE_X_PICK_M);
+    s_state    = ARM_STATE_BEZIER;
+    s_mode_req = ARM_MODE_BEZIER;
+    s_bz_phase = 20u;
+    s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+}
+
+/* ============================================================================
+ * 【抓取方式 B：小箱子】放下
+ *
+ * 与大箱子放下的区别:
+ *   顺序: **机械臂先运动到位 -> 底座再动**(大箱子是底座先伸出)
+ *   位置: 用 ARM_SMALL_PICK_Q1/Q2 与 ARM_SMALL_BASE_X_PICK_M
+ *   其余(速度/力矩/吸喷时序)完全一样
+ * ========================================================================== */
+extern "C" void Arm_Cycle_Place_Small(float __dwell_ms, float __speed, float __T)
+{
+    if ((!s_calibrated) || (!s_enabled)) { return; }
+
+    /* 换成小箱子的放下位(与抓取位独立, 保持原小箱子放下位置不变) */
+    s_small_save_q1 = s_rec_pick_q1;
+    s_small_save_q2 = s_rec_pick_q2;
+    s_rec_pick_q1   = ARM_SMALL_PLACE_Q1;
+    s_rec_pick_q2   = ARM_SMALL_PLACE_Q2;
+    s_small_restore = 1u;
+
+    s_pick_dwell_ms   = (uint32_t)Clamp_F((__dwell_ms > 0.0f) ? __dwell_ms : (float)ARM_PLACE_DWELL_MS, 0.0f, 5000.0f);
+    s_pick_speed      = Clamp_F(__speed, 0.0f, ARM_HOST_SPEED_MAX);
+    s_lift_T          = (__T > 0.0f) ? __T : ARM_SMALL_T_DEFAULT;
+    s_pick_press      = ARM_SMALL_PICK_PRESS;
+
+    s_q1_ref = s_q1; s_q2_ref = s_q2;
+    s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+    s_int1 = 0.0f; s_int2 = 0.0f;
+
+    s_place_mode    = 1u;                   /* 1 = 放下 */
+    s_suck_manual   = 0u;
+    s_vacuum        = true;                 /* 下降全程吸合, 到底切喷气 */
+    s_pick_h        = ARM_SMALL_PICK_H;
+    s_place_wait_ms = Now_Ms();
+    s_base_post_pending = (ARM_SMALL_ARM_FIRST != 0u) ? 1u : 0u;   /* 同抓取: 底座先完成时必须为 0 */
+    s_base_post_ms  = Now_Ms();
+    s_base_pick_target = ARM_SMALL_BASE_X_PLACE_M;
+
+    /* 同抓取: 关节空间下降 -> 到位切喷气 -> 只转肩关节抬起 -> 贝塞尔回位 */
+    s_js_a1 = s_q1;  s_js_a2 = s_q2;
+    s_js_b1 = ARM_SMALL_PLACE_Q1;
+    s_js_b2 = ARM_SMALL_PLACE_Q2;
+    s_js_T  = ARM_SMALL_DESCEND_T_S;
+    s_js_t0_ms = Now_Ms();
+    s_state    = ARM_STATE_BEZIER;
+    s_mode_req = ARM_MODE_BEZIER;
+    /* 底座先伸出, 进相位 20 等它到位; 到位后在相位20里启动关节空间下降(相位34) */
+    Publish_Base_X(ARM_SMALL_BASE_X_PLACE_M);
+    s_bz_phase = 20u;
+#if 0
+    if (!Begin_Grasp_Approach(ARM_SMALL_PICK_H, s_pick_speed, s_lift_T))
+    {
+        s_ik_clamped = true;
+        return;
+    }
+    s_state    = ARM_STATE_BEZIER;
+    s_mode_req = ARM_MODE_BEZIER;
+    s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+#endif
+#if 0
+    Publish_Base_X(ARM_SMALL_BASE_X_PICK_M);
+    s_state    = ARM_STATE_BEZIER;
+    s_mode_req = ARM_MODE_BEZIER;
+    s_bz_phase = 20u;
+    s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+#endif
+}
+
+void Arm_Cycle_Grasp(float __h, float __dwell_ms, float __speed, float __T)
 {
     Arm_Cmd c{}; c.type = ARM_CMD_CYCLE_GRASP;
     c.f[0] = __h; c.f[1] = __dwell_ms; c.f[2] = __speed; c.f[3] = __T;
@@ -1902,6 +2528,9 @@ extern "C" void Arm_Set_J3(float __q3)
  * ========================================================================== */
 extern "C" void Arm_Task(void)
 {
+    const uint32_t now_combo = Now_Ms();
+    Arm_Process_Rc_Combo(now_combo);
+
     if (!s_inited) { return; }
 
     /* ---- SWD lab channel first: a command may change mode before control ---- */
@@ -1911,6 +2540,18 @@ extern "C" void Arm_Task(void)
     while (Pop_Cmd(&cmd)) { Handle_Cmd(cmd); }
 
     Update_Motors();
+
+#if ARM_AUTO_ENABLE_AT_BOOT
+    /* 上电自动标定 + 进 JOINT(锁住上电时的姿态, 不会动).
+       只在两台电机都上线且无故障时做一次. */
+    if ((s_boot_en_done == 0u) && (s_fault == ARM_FAULT_NONE) &&
+        s_online1 && s_online2 && (s_state == ARM_STATE_OFF))
+    {
+        s_boot_en_done = 1u;
+        s_calibrated   = true;
+        Apply_Mode(ARM_MODE_JOINT);
+    }
+#endif
 
     const uint32_t now_us = Timestamp_Get_Us32();
     float dt = (float)(uint32_t)(now_us - s_last_us) * 1.0e-6f;
@@ -2107,6 +2748,14 @@ extern "C" void Arm_Task(void)
             }
         }
 
+        /* 机械臂在 POST 稳住后再让底座回缩 */
+        if ((s_base_post_pending != 0u) && (s_state == ARM_STATE_HOLD) &&
+            Elapsed_Ms(s_base_post_ms, ARM_BASE_RETRACT_DELAY_MS))
+        {
+            s_base_post_pending = 0u;
+            Publish_Base_X(ARM_BASE_X_POST_M);
+        }
+
         Ff_Update();
         foc = 1u;
         break;
@@ -2116,25 +2765,383 @@ extern "C" void Arm_Task(void)
     {
         if (!s_calibrated) { Fault_Set(ARM_FAULT_NOT_CALIB); break; }
 
+        /* 相位 20(仅放下): 底座先伸到抓取位, 等 ARM_PLACE_BASE_WAIT_MS 再开始下放 */
+        if (s_bz_phase == 20u)
+        {
+            s_vacuum  = true;        /* 下放全程保持吸取 */
+            /* 等底座期间把参考锁在实测位: 只给前馈会慢慢下沉, 起来时再被拉回 -> 看着"卡" */
+            s_q1_ref  = s_q1;
+            s_q2_ref  = s_q2;
+            s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+            Ff_Update();
+            foc = 1u;
+
+            /* ★ 底座到位就立即下探, 不再等固定时间.
+               GANTRY_FB 主题里有底座实际位置 x_m 和目标 x_tgt_m; 这里只看"实际到位". */
+            Gantry_Coord_Feedback_t fb;
+            if (Msg_Is_New(MSG_TOPIC_GANTRY_FB, s_fb_seq) &&
+                Msg_Latest(MSG_TOPIC_GANTRY_FB, &fb, sizeof(fb), &s_fb_seq))
+            {
+                s_fb_x_m   = fb.x_m;
+                s_fb_valid = 1u;
+                s_fb_ms    = Now_Ms();
+            }
+
+            /* 必须是本次动作之后的反馈, 否则拿到上一轮的旧值会误判"已到位" */
+            const bool fb_fresh = (s_fb_valid != 0u) && (s_fb_ms >= s_place_wait_ms);
+            const bool base_arrived = fb_fresh &&
+                                      (fabsf(s_fb_x_m - s_base_pick_target) <= ARM_BASE_ARRIVE_M);
+
+            if (base_arrived || Elapsed_Ms(s_place_wait_ms, ARM_PLACE_BASE_WAIT_MS))
+            {
+                if ((ARM_SMALL_JOINT_MODE != 0u) && (s_small_restore != 0u))
+                {
+                    /* ★ 小箱子(贴奇点)必须走关节空间: 不过逆解, 奇点不影响 */
+                    /* ★ 四个路点: 当前(POST) -> 抓取位 -> 抬起位 -> POST,
+                       全程只用一个五次时间律 -> 中间不停顿. */
+                    s_cj_w[0][0] = s_q1;                    s_cj_w[0][1] = s_q2;
+                    s_cj_w[1][0] = s_rec_pick_q1;           s_cj_w[1][1] = s_rec_pick_q2;
+                    s_cj_n = 2u;
+                    s_cj_quad = 0u;
+                    s_cj_cum[0] = 0.0f;
+                    s_cj_cum[1] = 1.0f;
+                    /* ★ 速度规划与大箱子完全一致: T = 路径长度 / ARM_PATH_V_NOM,
+                       不再手填秒数. 路径长度 = 四个关节路点换成末端点后的累加距离. */
+                    {
+                        /* 第一段只有两个路点: 当前 -> 抓取位 */
+                        Struct_Arm_2R_Pose wp4[2]{};
+                        float plen = 0.0f;
+                        for (uint8_t k = 0u; k < 2u; k++)
+                        {
+                            s_kin.FK(s_cj_w[k][0], s_cj_w[k][1], &wp4[k]);
+                            if (k > 0u)
+                            {
+                                const float ddx = wp4[k].x - wp4[k - 1u].x;
+                                const float ddy = wp4[k].y - wp4[k - 1u].y;
+                                plen += sqrtf((ddx * ddx) + (ddy * ddy));
+                            }
+                        }
+                        /* 同时受末端速度与关节最大转角约束:
+                           从 INIT(q2=-2.14) 到小箱子抓取位(q2=+0.13) 末端直线只有 24 cm,
+                           但 J2 要甩 2.27 rad(130°); 只按 plen 定 0.70 s 会让 J2 峰值角速度飙到 6.1 rad/s
+                           导致滞后 28.5° 末段抖动; 按关节角限速后从 POST 出发仍 0.70 s 不降速, 从 INIT 出发平滑无抖 */
+                        const float v_nom   = (s_pick_speed > 0.02f) ? Clamp_F(s_pick_speed, 0.05f, ARM_HOST_SPEED_MAX) : ARM_PATH_V_NOM;
+                        const float dq_max  = fmaxf(fabsf(s_cj_w[1][0] - s_cj_w[0][0]),
+                                                    fabsf(s_cj_w[1][1] - s_cj_w[0][1]));
+                        const float t_cart  = plen / (v_nom * ARM_SMALL_SPEED_SCALE);
+                        const float t_joint = dq_max / (ARM_SMALL_JOINT_VMAX * (v_nom / ARM_PATH_V_NOM));
+                        s_cj_T = Clamp_F(fmaxf(t_cart, t_joint), ARM_SMALL_T_MIN_S, ARM_SMALL_T_MAX_S);
+                    }
+                    s_cj_t0_ms = Timestamp_Get_Us32(); /* 复用为 us 起点, 消除 ms 量化导致 dq_ref 抖动 */
+                    s_cj_relay_done = 0u;
+                    s_bz_phase = 34u;
+                }
+                else
+                {
+                    /* 大箱子(安全区, r=266mm): 原来的贝塞尔路径不变 */
+                    (void)Begin_Grasp_Approach(s_pick_h, s_pick_speed, s_lift_T);
+                }
+            }
+            break;
+        }
+
+        /* ==================================================================
+         * 相位 31: 【小箱子】整条轨迹(贝塞尔 + 弧长 S 曲线)
+         *   几何: P(t)=(1-t)^2*P0 + 2t(1-t)*C + t^2*P0   (C = 2*PICK - P0)
+         *   时间: L(τ) = LEN * (6τ^5 - 15τ^4 + 10τ^3)
+         *   -> 吸取点(τ=0.5)速度最大, 底部不停顿
+         * ================================================================== */
+        if (s_bz_phase == 31u)
+        {
+            const float tau = (float)(uint32_t)(Now_Ms() - s_vp_t0_ms) / (1000.0f * s_vp_T);
+            const float tt  = Clamp_F(tau, 0.0f, 1.0f);
+            const float smv = tt * tt * tt * (10.0f + tt * ((6.0f * tt) - 15.0f));
+            const float L   = smv * s_vp_len;
+
+            /* 弧长 -> 路径参数 t(查表 + 线性插值) */
+            uint32_t k = 0u;
+            while (((k + 2u) < ARM_SMALL_VPLAN_N) && (s_vp_tab[k + 1u] < L)) { k++; }
+            const float seg  = s_vp_tab[k + 1u] - s_vp_tab[k];
+            const float frac = (seg > 1.0e-9f) ? ((L - s_vp_tab[k]) / seg) : 0.0f;
+            const float tp   = ((float)k + frac) / (float)(ARM_SMALL_VPLAN_N - 1u);
+
+            const float um = 1.0f - tp;
+            const float px = (um * um * s_vp_p0x) + (2.0f * um * tp * s_vp_cx) + (tp * tp * s_vp_p0x);
+            const float py = (um * um * s_vp_p0y) + (2.0f * um * tp * s_vp_cy) + (tp * tp * s_vp_p0y);
+
+            /* 放下: 到吸取点前 ARM_PLACE_BLOW_LEAD_M 切喷气 */
+            if ((s_place_mode != 0u) && (s_vacuum != 0u) &&
+                (L >= ((0.5f * s_vp_len) - ARM_PLACE_BLOW_LEAD_M)))
+            {
+                s_vacuum = false;
+            }
+
+            const Struct_Arm_2R_IK ik31 = s_kin.IK(px, py, Elbow_For_Sign(s_rec_pick_q2));
+            /* ★ 只要在可达圆环内就走(不再要求 limit_ok: 它是软限位余量判断,
+               在折叠奇点附近会把本来能到的点误判成超限), 关节再单独钳一次. */
+            if (ik31.reachable)
+            {
+                float q1c = ik31.q1, q2c = ik31.q2;
+                s_kin.Clamp_To_Limits(&q1c, &q2c);
+                s_dq1_ref = Clamp_F((q1c - s_q1_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+                s_dq2_ref = Clamp_F((q2c - s_q2_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+                s_q1_ref  = q1c;
+                s_q2_ref  = q2c;
+            }
+            else
+            {
+                s_ik_clamped = true;
+                s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+            }
+
+            Ff_Update();
+            foc = 1u;
+
+            if (tau >= 1.0f)
+            {
+                /* ---- 走完: 做和相位 7 完成一样的收尾 ---- */
+                /* ★ 先记下本次是抓还是放(后面会清 0) */
+                const uint8_t was_place = s_place_mode;
+
+                if (s_small_restore != 0u)
+                {
+                    s_rec_pick_q1      = s_small_save_q1;
+                    s_rec_pick_q2      = s_small_save_q2;
+                    s_base_pick_target = ARM_BASE_X_PICK_M;
+                    s_small_restore    = 0u;
+                }
+                if (was_place != 0u) { s_vacuum = false; }
+
+                /* ★ 小箱子顺序: 机械臂已全部走完, 现在才让底座动.
+                   抓取 -> 底座伸出到抓取位; 放下 -> 底座回位.
+                   这里**不能**再置 s_base_post_pending(它会把目标又改回 8 mm, 底座就不动了). */
+                Publish_Base_X((was_place != 0u) ? ARM_BASE_X_POST_M : ARM_SMALL_BASE_X_PICK_M);
+                s_base_post_pending = 0u;
+                s_place_mode = 0u;
+
+                s_state    = ARM_STATE_HOLD;
+                s_mode_req = ARM_MODE_HOLD;
+                s_target_q1 = s_q1_ref;
+                s_target_q2 = s_q2_ref;
+                s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+                s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+                s_ddq1_ref = 0.0f; s_ddq2_ref = 0.0f;
+            }
+            break;
+        }
+
+        /* ==================================================================
+         * 相位 34/35: 【小箱子】**关节空间**下降 / 抬升
+         *   34: 关节直接插值到标定抓取位(不用逆解 -> 奇点不再影响)
+         *   35: 只增大 q1(肘角不变) -> 抬起 ~13 mm, 吸盘只歪 ~4°
+         * ================================================================== */
+        /* ==================================================================
+         * 相位 34: 【小箱子】**一条连续关节轨迹**(中间不停)
+         *
+         *   路径: POST -> 抓取位 -> 抬起位 -> POST  (四个路点, 全在关节空间)
+         *   时间: 对**全程弧长**只用一个五次曲线 -> 只有起点/终点速度为 0,
+         *         经过抓取点和抬起点时**速度不为 0** -> 底部不停顿、抬完不停顿。
+         *   气路: 路径走过抓取点的那一帧切换(抓取->吸合, 放下->喷气)
+         * ================================================================== */
+        /* ==================================================================
+         * 相位 34/35: 【小箱子】**两段独立关节轨迹**(和大箱子一样)
+         *   34 下探 : POST -> 抓取位        (五次曲线, 两端速度归零)
+         *   35 回位 : 抓取位 -> 抬起位 -> POST (同一段内连续, 两端归零)
+         *   -> 两段之间自然停顿, 不用任何延时.
+         * ================================================================== */
+        if ((s_bz_phase == 34u) || (s_bz_phase == 35u))
+        {
+            const float tt = Clamp_F((float)(uint32_t)(now_us - s_cj_t0_ms) * 1.0e-6f / s_cj_T, 0.0f, 1.0f);
+            const float sm = tt * tt * tt * (10.0f + tt * ((6.0f * tt) - 15.0f));   /* 0..1, 两端导数为 0 */
+
+            float q1c;
+            float q2c;
+            if ((s_cj_quad != 0u) && (s_cj_n >= 3u))
+            {
+                /* 二次贝塞尔: P0 = 第1点, C = 第2点(抬起位), P2 = 第3点.
+                   抬起点作为控制点 -> 转弯处变成圆滑过渡, 不再有折角冲击. */
+                const float u = 1.0f - sm;
+                q1c = (u * u * s_cj_w[0][0]) + (2.0f * u * sm * s_cj_w[1][0]) + (sm * sm * s_cj_w[2][0]);
+                q2c = (u * u * s_cj_w[0][1]) + (2.0f * u * sm * s_cj_w[1][1]) + (sm * sm * s_cj_w[2][1]);
+            }
+            else
+            {
+                uint8_t seg = 0u;
+                while ((seg + 1u < s_cj_n) && (sm > s_cj_cum[seg + 1u])) { seg++; }
+                const float span = s_cj_cum[seg + 1u] - s_cj_cum[seg];
+                const float f    = (span > 1.0e-6f) ? Clamp_F((sm - s_cj_cum[seg]) / span, 0.0f, 1.0f) : 0.0f;
+                q1c = s_cj_w[seg][0] + ((s_cj_w[seg + 1u][0] - s_cj_w[seg][0]) * f);
+                q2c = s_cj_w[seg][1] + ((s_cj_w[seg + 1u][1] - s_cj_w[seg][1]) * f);
+            }
+
+            s_dq1_ref = Clamp_F((q1c - s_q1_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+            s_dq2_ref = Clamp_F((q2c - s_q2_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+            s_q1_ref  = q1c;
+            s_q2_ref  = q2c;
+
+            Ff_Update();
+            foc = 1u;
+
+            /* 抬升至 65% 时间(五次曲线已完成 76% 高度, 箱子早已离地): 提前平滑启动底座回缩, 与臂收尾重叠无缝衔接 */
+            if ((s_bz_phase == 35u) && (tt >= 0.65f) && (s_cj_relay_done == 0u))
+            {
+                s_cj_relay_done = 1u;
+                Publish_Base_X(ARM_BASE_X_POST_M);
+            }
+
+            if (tt >= 1.0f)
+            {
+                if (s_bz_phase == 34u)
+                {
+                    /* 到底: 切气路(抓取->吸合, 放下->喷气), 然后进第二段 */
+                    if (s_place_mode == 0u) { s_vacuum = true;  }
+                    else                    { s_vacuum = false; }
+
+                    /* 第二段: 抓取位 -> 抬起位(只动 q1) -> POST */
+                    s_cj_w[0][0] = s_rec_pick_q1;                 s_cj_w[0][1] = s_rec_pick_q2;
+                    s_cj_w[1][0] = s_rec_pick_q1 + ARM_SMALL_LIFT_DQ1; s_cj_w[1][1] = s_rec_pick_q2;
+                    s_cj_w[2][0] = ARM_HOME_Q1_DEFAULT;               s_cj_w[2][1] = ARM_HOME_Q2_DEFAULT;
+                    s_cj_n = 3u;
+                    s_cj_quad = 1u;
+                    {
+                        Struct_Arm_2R_Pose wp3[3]{};
+                        float plen = 0.0f;
+                        for (uint8_t k = 0u; k < 3u; k++)
+                        {
+                            s_kin.FK(s_cj_w[k][0], s_cj_w[k][1], &wp3[k]);
+                            if (k > 0u)
+                            {
+                                const float ddx = wp3[k].x - wp3[k - 1u].x;
+                                const float ddy = wp3[k].y - wp3[k - 1u].y;
+                                plen += sqrtf((ddx * ddx) + (ddy * ddy));
+                            }
+                        }
+                        s_cj_cum[0] = 0.0f;
+                        s_cj_cum[1] = (plen > 1.0e-6f) ? 0.06f : 0.5f;   /* 抬起段很短, 给一个小比例 */
+                        s_cj_cum[2] = 1.0f;
+                        const float v_nom   = (s_pick_speed > 0.02f) ? Clamp_F(s_pick_speed, 0.05f, ARM_HOST_SPEED_MAX) : ARM_PATH_V_NOM;
+                        const float dq_max  = fmaxf(fabsf(s_cj_w[2][0] - s_cj_w[0][0]),
+                                                    fabsf(s_cj_w[2][1] - s_cj_w[0][1]));
+                        const float t_cart  = plen / (v_nom * ARM_SMALL_SPEED_SCALE);
+                        const float t_joint = dq_max / (ARM_SMALL_JOINT_VMAX * (v_nom / ARM_PATH_V_NOM));
+                        s_cj_T = Clamp_F(fmaxf(t_cart, t_joint), ARM_SMALL_T_MIN_S, ARM_SMALL_T_MAX_S);
+                    }
+                    s_cj_t0_ms = Timestamp_Get_Us32();
+                    s_bz_phase = 35u;
+                }
+                else
+                {
+                    /* 两段都完成: 还原大箱子参数, 底座回位, 进 HOLD */
+                    if (s_small_restore != 0u)
+                    {
+                        s_rec_pick_q1      = s_small_save_q1;
+                        s_rec_pick_q2      = s_small_save_q2;
+                        s_base_pick_target = ARM_BASE_X_PICK_M;
+                        s_small_restore    = 0u;
+                    }
+                    /* 经 msg_center 通知末端舵机: 小箱子完全抓起到 POST -> 转 180°; 放下抬离 -> 回 0° */
+                    if (s_place_mode != 0u)
+                    {
+                        s_vacuum = false;
+                        Publish_End_Servo(MSG_END_SERVO_HOME);
+                    }
+                    else
+                    {
+                        Publish_End_Servo(MSG_END_SERVO_FLIP_180);
+                    }
+                    s_place_mode = 0u;
+                    if (s_cj_relay_done == 0u) { Publish_Base_X(ARM_BASE_X_POST_M); }
+                    s_cj_relay_done = 0u;
+                    s_base_post_pending = 0u;
+                    s_state    = ARM_STATE_HOLD;
+                    s_mode_req = ARM_MODE_HOLD;
+                    s_target_q1 = s_q1_ref;
+                    s_target_q2 = s_q2_ref;
+                    s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+                    s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+                    s_ddq1_ref = 0.0f; s_ddq2_ref = 0.0f;
+                }
+            }
+            break;
+        }
+
+        /* ==================================================================
+         * 相位 33: 【小箱子】预抬升 —— 竖直、慢、只抬 ARM_SMALL_PRELIFT_M
+         *   目的: 底部吸盘保持尽量平贴得脱开箱面, 然后才转入曲线抬升
+         * ================================================================== */
+        if (s_bz_phase == 33u)
+        {
+            const float tt = Clamp_F((float)(uint32_t)(Now_Ms() - s_pre_t0_ms) / (ARM_SMALL_PRELIFT_T_S * 1000.0f),
+                                     0.0f, 1.0f);
+            const float sm = tt * tt * tt * (10.0f + tt * ((6.0f * tt) - 15.0f));
+            const float px = s_pre_x0;
+            const float py = s_pre_y0 + (ARM_SMALL_PRELIFT_M * sm);
+
+            const Struct_Arm_2R_IK ikp = s_kin.IK(px, py, s_bz_elbow);
+            if (ikp.reachable && ikp.limit_ok)
+            {
+                float q1c = ikp.q1, q2c = ikp.q2;
+                s_kin.Clamp_To_Limits(&q1c, &q2c);
+                s_dq1_ref = Clamp_F((q1c - s_q1_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+                s_dq2_ref = Clamp_F((q2c - s_q2_ref) / dt, -s_bz_vj_max, s_bz_vj_max);
+                s_q1_ref  = q1c;
+                s_q2_ref  = q2c;
+            }
+            Ff_Update();
+            foc = 1u;
+
+            /* 抬升至 65% 时间(五次曲线已完成 76% 高度, 箱子早已离地): 提前平滑启动底座回缩, 与臂收尾重叠无缝衔接 */
+            if ((s_bz_phase == 35u) && (tt >= 0.65f) && (s_cj_relay_done == 0u))
+            {
+                s_cj_relay_done = 1u;
+                Publish_Base_X(ARM_BASE_X_POST_M);
+            }
+
+            if (tt >= 1.0f)
+            {
+                /* 预抬完成 -> 接着走原来的抬升曲线(从当前点出发) */
+                Bz_Start(7u, s_pre_x0, s_pre_y0 + ARM_SMALL_PRELIFT_M,
+                         s_pre_x0, s_pre_y0 + s_grasp_h,
+                         s_home_x, s_home_y, s_pick_speed, s_lift_T);
+            }
+            break;
+        }
+
         /* dwell at the suction point: hold the pose (that is exactly
            T = t_ff + kp(angle-angle_last) + kd(w-w_last) with the latched ref),
            then switch the vacuum on and start climbing. */
         if ((s_bz_phase == 2u) || (s_bz_phase == 6u))
         {
+            /* ★ 放下模式: 先保持吸合 ARM_PLACE_SETTLE_MS 等 J1/J2 追平(箱底与地面完全平行落稳),
+               再断开 PE13 并切 PE2 喷气平稳脱开, 绝不在空中歪着撒手 */
+            if ((s_place_mode != 0u) && Elapsed_Ms(s_bz_t0, ARM_PLACE_SETTLE_MS))
+            {
+                s_vacuum = false;
+            }
             s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
             Ff_Update();
             foc = 1u;
 
             if (Elapsed_Ms(s_bz_t0, s_pick_dwell_ms))
             {
-                s_vacuum = true;
+                if (s_place_mode == 0u) { s_vacuum = true; }   /* 抓取: 吸合; 放下: 保持喷气 */
                 if (s_bz_phase == 6u)
                 {
-                    /* grasp -> lift: start where the cup actually pressed, with a
-                       vertical tangent, then bend towards the post-grasp pose */
-                    Bz_Start(7u, s_press_x, s_press_y,
-                             s_press_x, s_press_y + s_grasp_h,
-                             s_home_x, s_home_y, s_pick_speed, s_lift_T);
+                    /* 吸盘已保压吸紧: 机械臂先沿贝塞尔抬升至抓取后位置, 底座等抬升走完再缩回 */
+                    if (s_small_restore != 0u)
+                    {
+                        /* ★ 小箱子: 先竖直慢慢抬 ARM_SMALL_PRELIFT_M, 减小吸盘倾斜 */
+                        s_pre_x0    = s_press_x;
+                        s_pre_y0    = s_press_y;
+                        s_pre_t0_ms = Now_Ms();
+                        s_bz_phase  = 33u;
+                    }
+                    else
+                    {
+                        Bz_Start(7u, s_press_x, s_press_y,
+                                 s_press_x, s_press_y + s_grasp_h,
+                                 s_home_x, s_home_y, s_pick_speed, s_lift_T);
+                    }
                 }
                 else
                 {
@@ -2146,14 +3153,48 @@ extern "C" void Arm_Task(void)
             break;
         }
 
-        const float t = Clamp_F((float)(uint32_t)(Now_Ms() - s_bz_t0) / (s_bz_T * 1000.0f),
+        const float t = Clamp_F((float)(uint32_t)(now_us - s_bz_t0_us) * 1.0e-6f / s_bz_T,
                                 0.0f, 1.0f);
-        const float sm = t * t * (3.0f - (2.0f * t));
+        /* 下探末段(t >= 0.65, 触碰前 ~210 ms)提前打开 PE13 吸盘建立负压，落点无需停顿直接起抬 */
+        /* ★ 只有「抓取」才在下探 65% 提前吸合。
+           1 = 把它改成 `((s_bz_phase == 8u) && (t >= 0.65f) && (s_place_mode == 0u))` 就不会在放下时反复打开. */
+        if ((s_bz_phase == 8u) && (t >= 0.65f) && (s_place_mode == 0u))
+        {
+            s_vacuum = true;
+        }
+        /* 大箱子抬升至 65% 时间(高度已完成 76%, 箱子已高高离地): 提前启动底座回缩, 与臂收尾平滑重叠 */
+        if ((s_bz_phase == 7u) && (t >= 0.65f) && (s_base_post_pending == 0u))
+        {
+            s_base_post_pending = 2u;   /* 2 = 已提前发过回缩 */
+            Publish_Base_X(ARM_BASE_X_POST_M);
+        }
+        /* 五次最小加加速度时间尺度: 起点/终点速度和加速度都为 0.
+           原来的 3t^2-2t^3 终点减速度为 -6/T^2, 到位瞬间力矩前馈阶跃 -> 弹一下 */
+        const float sm = t * t * t * (10.0f + t * ((6.0f * t) - 15.0f));
         const float um = 1.0f - sm;
         const float px = (um * um * s_bz_p0x) + (2.0f * um * sm * s_bz_cx) + (sm * sm * s_bz_p1x);
         const float py = (um * um * s_bz_p0y) + (2.0f * um * sm * s_bz_cy) + (sm * sm * s_bz_p1y);
 
-        const Struct_Arm_2R_IK ik = s_kin.IK(px, py, s_bz_elbow);
+        /* ★ 放下: 下降快到位时提前切喷气(停吸取) —— 让工件在最后几毫米就泄压,
+           不会“吸着硬墨”地压下去. 到位那一拍还会再设一次(幂等, 不影响). */
+        if ((s_bz_phase == 8u) && (s_place_mode != 0u) && (s_vacuum != 0u))
+        {
+            const float dxb = px - s_press_x;
+            const float dyb = py - s_press_y;
+            if (((dxb * dxb) + (dyb * dyb)) <= (ARM_PLACE_BLOW_LEAD_M * ARM_PLACE_BLOW_LEAD_M))
+            {
+                s_vacuum = false;      /* 提前断开吸取 -> Sync_Suck_Output() 当拍就开喷气 */
+            }
+        }
+
+        /* ★ 仅小箱子: 指令点贴到工作空间内死点(r=203mm 大臂小臂完全折叠)时,
+           逆解在那里判不可达 -> 下去了回不来. 这里把指令点沿径向
+           往外推 0.5 mm(仅数值保护, 实车位置影响 <1mm), **不改你标定的抓取位**.
+           大箱子流程 s_small_restore=0, 不会进入这个分支. */
+        /* (已取消奇点数值保护: 在折叠奇点附近推点会让 q2 跳变 -> 往下扎坑) */
+
+
+        Struct_Arm_2R_IK ik = s_kin.IK(px, py, s_bz_elbow);
         if (!(ik.reachable && ik.limit_ok))
         {
             /* The path left the workspace.  Faulting here means cutting the
@@ -2215,25 +3256,87 @@ extern "C" void Arm_Task(void)
             }
             else if (s_bz_phase == 8u)
             {
-                /* landed on the object: settle, then suck and climb */
-                s_bz_phase = 6u;
-                s_bz_t0 = Now_Ms();
-                s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+                /* 到达吸取点:
+                   - 抓取: 确保吸盘吸合;
+                   - 放下: **到底这一刻就断开继电器(喷气)**, 然后才起抬.
+                     (原来只写在"驻留段"里, 但默认 dwell=0 会跳过驻留相位 ->
+                      继电器一直吸到抬到顶上才断, 不是"到底就断".)
+                   底座此时不动: 箱子必须先被机械臂抬离地面, 底座再回缩, 否则拖着箱子走吸不住 */
+                if (s_place_mode == 0u) { s_vacuum = true; }
+                else if (s_pick_dwell_ms == 0u) { s_vacuum = false; } /* 有驻留时先在 phase 6 吸住稳平 ARM_PLACE_SETTLE_MS 再切喷气 */
+                if (s_pick_dwell_ms == 0u)
+                {
+                    if (s_small_restore != 0u)
+                    {
+                        /* ★ 小箱子: 先竖直慢慢抬 ARM_SMALL_PRELIFT_M, 减小吸盘倾斜 */
+                        s_pre_x0    = s_press_x;
+                        s_pre_y0    = s_press_y;
+                        s_pre_t0_ms = Now_Ms();
+                        s_bz_phase  = 33u;
+                    }
+                    else
+                    {
+                        Bz_Start(7u, s_press_x, s_press_y,
+                                 s_press_x, s_press_y + s_grasp_h,
+                                 s_home_x, s_home_y, s_pick_speed, s_lift_T);
+                    }
+                }
+                else
+                {
+                    s_bz_phase = 6u;
+                    s_bz_t0 = Now_Ms();
+                    s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+                }
             }
             else if (s_bz_phase == 5u)
             {
                 s_bz_phase = 2u;
                 s_bz_t0 = Now_Ms();
-                s_vacuum = true;
+                if (s_place_mode == 0u) { s_vacuum = true; }
                 s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
             }
             else
             {
+                /* 抓取后抬升段(phase 7)走完 = 箱子已抬到 POST 位.
+                   底座不在这一拍立刻回缩, 等机械臂在 HOLD 里稳住 ARM_BASE_RETRACT_DELAY_MS
+                   再发, 避免"臂刚刹停 + 底座起步"两个冲击叠在一起 */
+                if (s_bz_phase == 7u)
+                {
+                    /* ★ 小箱子流程结束: 把大箱子的抓取位还回去.
+                       大箱子流程 s_small_restore 始终为 0, 这个分支对它没有任何影响. */
+                    if (s_small_restore != 0u)
+                    {
+                        s_rec_pick_q1      = s_small_save_q1;
+                        s_rec_pick_q2      = s_small_save_q2;
+                        s_base_pick_target = ARM_BASE_X_PICK_M;   /* 底座目标也还回大箱子的 */
+                        s_small_restore    = 0u;
+#if ARM_SMALL_ARM_FIRST
+                        /* ★ 小箱子: 机械臂已经到位, 现在才让底座动(伸出去或回位) */
+                        Publish_Base_X(s_place_mode != 0u ? ARM_BASE_X_POST_M : ARM_SMALL_BASE_X_PICK_M);
+#endif
+                    }
+                    s_base_post_pending = 1u;
+                    s_base_post_ms = Now_Ms();
+                    /* 经 msg_center 通知末端舵机: 放下抬离 -> 回 0°; 物体完全抓起到 POST -> 转 180° */
+                    if (s_place_mode != 0u)
+                    {
+                        s_vacuum = false;
+                        Publish_End_Servo(MSG_END_SERVO_HOME);
+                    }
+                    else
+                    {
+                        Publish_End_Servo(MSG_END_SERVO_FLIP_180);
+                    }
+                    s_place_mode = 0u;
+                }
                 s_state = ARM_STATE_HOLD;
                 s_mode_req = ARM_MODE_HOLD;
                 s_target_q1 = s_q1_ref;
                 s_target_q2 = s_q2_ref;
                 s_dq1_ref = 0.0f; s_dq2_ref = 0.0f;
+                /* 清掉加速度低通状态, 否则 HOLD 第一拍会多带一个反向惯性前馈脉冲 */
+                s_dq1_prev = 0.0f; s_dq2_prev = 0.0f;
+                s_ddq1_ref = 0.0f; s_ddq2_ref = 0.0f;
             }
         }
         break;
@@ -2282,8 +3385,24 @@ extern "C" void Arm_Task(void)
     {
         static uint8_t sel = 0u;
 
-        const float pos1 = Joint_To_Motor(s_q1_ref, s_pzero1, s_dir1, s_cfg.q1_offset);
-        const float pos2 = Joint_To_Motor(s_q2_ref, s_pzero2, s_dir2, s_cfg.q2_offset);
+        /* 位置参考离实测位置太远时, 夹住 —— 6014 的 PD 是由 (pos_ref - q) 算的,
+           kp 大时接触力会一路顶到几十牛。夹住误差等于从源头限力。 */
+        float q1_cmd = s_q1_ref;
+        float q2_cmd = s_q2_ref;
+        {
+            const float e1 = q1_cmd - s_q1;
+            const float e2 = q2_cmd - s_q2;
+            if (e1 > ARM_ERR_CLAMP_DEFAULT)  { q1_cmd = s_q1 + ARM_ERR_CLAMP_DEFAULT; }
+            if (e1 < -ARM_ERR_CLAMP_DEFAULT) { q1_cmd = s_q1 - ARM_ERR_CLAMP_DEFAULT; }
+            if (e2 > ARM_ERR_CLAMP_DEFAULT)  { q2_cmd = s_q2 + ARM_ERR_CLAMP_DEFAULT; }
+            if (e2 < -ARM_ERR_CLAMP_DEFAULT) { q2_cmd = s_q2 - ARM_ERR_CLAMP_DEFAULT; }
+        }
+
+        const float pos1 = Joint_To_Motor(q1_cmd, s_pzero1, s_dir1, s_cfg.q1_offset);
+        const float pos2 = Joint_To_Motor(q2_cmd, s_pzero2, s_dir2, s_cfg.q2_offset);
+        /* 注意: 这里不再叠加 kd*dq_ref —— 6014 内部已经按 (dq_ref-dq) 做阻尼,
+           再把它当前馈加进去, 抬升时会在起步/末端各多出好几 N.m 的"猛抬+猛刹",
+           手感就是"力矩突然把臂往回抬"。 */
         const float tff1 = (float)s_dir1 * (s_tau1_ff + s_int1);
         const float tff2 = (float)s_dir2 * (s_tau2_ff + s_int2);
 
@@ -2308,6 +3427,10 @@ extern "C" void Arm_Task(void)
     }
 
     Publish_Status();
+#if ARM_VACUUM_PIN_ENABLE
+    Relay_Set(RELAY_OUT_PE13, s_vacuum);   /* PE13 吸盘(原有) */
+    Sync_Suck_Output();               /* PE2/PE3 吸盘继电器(新, 同一状态) */
+#endif
 
     /* ---- SWD observation snapshot ---- */
     g_lab_obs[0] = s_q1;  g_lab_obs[1] = s_q2;

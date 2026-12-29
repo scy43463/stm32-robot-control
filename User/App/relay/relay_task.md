@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 层 | **App**（`User/App/relay/`）|
-| 引脚 | **PA0**、**PA2**（与 CubeMX 现有配置一致；PE9/PE13 也配了输出，本模块不用）|
-| **有效电平** | **高电平吸合**（`RELAY_PA0_ACTIVE_LOW = 0`、`RELAY_PA2_ACTIVE_LOW = 0`）|
+| 引脚 | **PA0**、**PA2**（上楼梯支撑）、**PE9**（夹爪气动阀；高电平吸合=闭合夹紧，默认低电平=张开）、**PE13**（机械臂吸盘继电器；高电平吸合=吸盘开，默认低电平=关闭）|
+| **有效电平** | **高电平吸合**（`RELAY_PA0_ACTIVE_LOW = 0`、`RELAY_PA2_ACTIVE_LOW = 0`、`RELAY_PE9_ACTIVE_LOW = 0`、`RELAY_PE13_ACTIVE_LOW = 0`）|
 | 上电默认 | **断开**（输出低）|
 | 每拍行为 | 无条件重写期望电平（幂等）|
 | 驱动方式 | 直接写 GPIO；`RELAY_USE_ELECTRIC=1` 时可切到 `dev_electric` |
@@ -19,9 +19,15 @@
 #define RELAY_PA0_Pin         GPIO_PIN_0
 #define RELAY_PA2_GPIO_Port   GPIOA
 #define RELAY_PA2_Pin         GPIO_PIN_2
+#define RELAY_PE9_GPIO_Port   GPIOE
+#define RELAY_PE9_Pin         GPIO_PIN_9
+#define RELAY_PE13_GPIO_Port  GPIOE
+#define RELAY_PE13_Pin        GPIO_PIN_13
 
 #define RELAY_PA0_ACTIVE_LOW  0     /* 0 = 高电平吸合（本车继电器模块） */
 #define RELAY_PA2_ACTIVE_LOW  0
+#define RELAY_PE9_ACTIVE_LOW  0     /* 0 = 低电平默认张开，高电平吸合闭合夹爪 */
+#define RELAY_PE13_ACTIVE_LOW 0     /* 0 = 低电平默认关闭，高电平吸合开启机械臂吸盘 */
 
 #define RELAY_USE_ELECTRIC    0     /* 1 = 走 dev_electric（需 CubeMX 里 RELAY_x 标签） */
 #define RELAY_BENCH_MODE      0     /* 1 = 台架演示：2 s 节拍 A吸/A断/B吸/B断 */
@@ -58,7 +64,7 @@ pa0 = (state >= 1 && state <= 6) || (state >= 8 && state <= 13);
 pa2 = (state >= 2 && state <= 13);
 ```
 
-> 集成约定：状态机在“13 之后的 1 s”里必须**保持 state = 13**，进入 14 才切，否则 PA2 会提前断开。
+> 集成约定：状态机在“13 之后的 1 s”里必须**保持 state = 13**，进入 14 才切，否则 PA2 会提前断开。`Relay_Apply_Stair_State()` **不改 `RELAY_OUT_PE9` 与 `RELAY_OUT_PE13`**，避免上楼梯时误动夹爪或机械臂吸盘。
 
 ## 4. API
 

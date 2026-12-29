@@ -36,10 +36,14 @@ osThreadId_t gimbal_task_handle = nullptr;
 osThreadId_t highRise_task_handle = nullptr;
 osThreadId_t debug_task_handle = nullptr;
 
-/* ---- 超时计数(执行时间超过周期就 +1;调试时看它,一直涨说明这拍根本算不完)---- */
-volatile uint32_t motor_task_overrun = 0u;
-volatile uint32_t robot_task_overrun = 0u;
-volatile uint32_t imu_task_overrun = 0u;   /* 1kHz 跑 EKF 撑不住时这里会一直涨 */
+/* ---- 超时计数与峰值耗时(执行时间超过周期就 +1; 峰值 us 供实时链路评估) ---- */
+volatile uint32_t motor_task_overrun  = 0u;
+volatile uint32_t robot_task_overrun  = 0u;
+volatile uint32_t imu_task_overrun    = 0u;   /* 1kHz 跑 EKF 撑不住时这里会一直涨 */
+volatile uint32_t arm_task_overrun    = 0u;
+volatile uint32_t robot_task_max_us   = 0u;
+volatile uint32_t arm_task_max_us     = 0u;
+volatile uint32_t gantry_task_max_us  = 0u;
 
 /* osThreadNew 失败次数:>0 说明 FreeRTOS 堆不够(configTOTAL_HEAP_SIZE 太小) */
 volatile uint32_t g_thread_create_failed = 0u;
@@ -97,6 +101,7 @@ static void start_robot_task(void *argument)
         Robot_Task();                                   //跑一拍
 
         uint32_t dt_us = (uint32_t)(DWT_GetTimeline_us() - t0);
+        if (dt_us > robot_task_max_us) { robot_task_max_us = dt_us; }
         if (dt_us > (ROBOT_TASK_PERIOD_MS * 1000u))
         {
             robot_task_overrun++;
@@ -176,7 +181,9 @@ static void start_imu_task(void *argument)
         }
 
         next += IMU_TASK_PERIOD_MS;
+#if !ROBOT_HAVE_GANTRY
         Imu_Ext_Task();     /* second IMU: online/offline bookkeeping */
+#endif
         g_task_tick[4]++;   /* imu 心跳 */
         osDelayUntil(next);
     }
@@ -273,29 +280,38 @@ static void start_debug_task(void *argument)
 static void start_probe_task(void *argument)
 {
     (void)argument;
+    uint32_t next = osKernelGetTickCount();
     for (;;)
     {
         Probe_Task();
-        osDelay(PROBE_TASK_PERIOD_MS);
+        next += PROBE_TASK_PERIOD_MS;
+        osDelayUntil(next);
     }
 }
 #endif
 
-#if (ROBOT_ARM_ONLY || ROBOT_UPPER_BODY_ONLY)
+#if (ROBOT_ARM_ONLY || ROBOT_UPPER_BODY_ONLY || ROBOT_HAVE_ARM)
 static void start_arm_task(void *argument)
 {
     (void)argument;
     uint32_t next = osKernelGetTickCount();
     for (;;)
     {
+        uint64_t t0 = DWT_GetTimeline_us();
         Arm_Task();
+        uint32_t dt_us = (uint32_t)(DWT_GetTimeline_us() - t0);
+        if (dt_us > arm_task_max_us) { arm_task_max_us = dt_us; }
+        if (dt_us > (ARM_TASK_PERIOD_MS * 1000u))
+        {
+            arm_task_overrun++;
+        }
         next += ARM_TASK_PERIOD_MS;
         osDelayUntil(next);
     }
 }
 #endif
 
-#if (ROBOT_GANTRY_ONLY || ROBOT_UPPER_BODY_ONLY)
+#if (ROBOT_GANTRY_ONLY || ROBOT_UPPER_BODY_ONLY || ROBOT_HAVE_GANTRY)
 extern volatile uint32_t gantry_task_overrun;
 static void start_gantry_task(void *argument)
 {
@@ -305,7 +321,9 @@ static void start_gantry_task(void *argument)
     {
         uint64_t t0 = DWT_GetTimeline_us();
         Gantry_Task();
-        if ((uint32_t)(DWT_GetTimeline_us() - t0) > (GANTRY_TASK_PERIOD_MS * 1000u))
+        uint32_t dt_us = (uint32_t)(DWT_GetTimeline_us() - t0);
+        if (dt_us > gantry_task_max_us) { gantry_task_max_us = dt_us; }
+        if (dt_us > (GANTRY_TASK_PERIOD_MS * 1000u))
         {
             gantry_task_overrun++;
         }

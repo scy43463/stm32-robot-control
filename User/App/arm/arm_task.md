@@ -45,6 +45,10 @@ R1（`C:\Users\HP\Desktop\R1\R1\LGRobotSystem`）和本臂是**两台不同的�
 | J3 | LingZu RS-05，ID 5，FDCAN2 1 Mbps（默认**不使能**） |
 | 调试串口 | UART7，PE7/PE8，921600 8N1，~2 Hz 文本行 |
 | 几何 | L1 = 0.350 m，L2 = 0.147 m |
+| 吸盘继电器 | **PE13**（`RELAY_OUT_PE13`，高电平吸合，默认低电平关闭，`ARM_VACUUM_PIN_ENABLE = 1`） |
+| 固化三点（2026-12-11） | INIT `(1.5580, -2.0519)` / `X=0.00 m`；PICK `(-0.3683, -0.7761)` / `X=0.2894 m`；POST `(1.3014, -0.7250)` / `X=0.00 m`；单段贝塞尔 `0.60 s` + 落点即开吸盘保压 `280 ms`，经 `MSG_TOPIC_GANTRY_CMD` 同步联动底座 X 轴 |
+| 防回弹（2026-12-12） | ① 贝塞尔时间尺度改五次最小加加速度 `10t³-15t⁴+6t⁵`（起停速度、加速度都为 0，原 `3t²-2t³` 终点有 `-6/T²` 减速度台阶）；② 插值改用 µs 计时（ms 计时在 2 ms 节拍下 `dq_ref` 抖 ±50%）；③ 6014 帧无速度参考，`kd` 只拖实测速度，运动中积累滞后、停下瞬间回弹 → 前馈补 `kd·dq_ref`，等效 `kd·(dq_ref − dq)`；④ BEZIER→HOLD 清 `ddq_ref / dq_prev`；⑤ 抓取后先抬臂到 POST，HOLD 稳住 `ARM_BASE_RETRACT_DELAY_MS = 250 ms` 后才发底座回缩 |
+| 提速定型（2026-12-20） | ① 小箱子相位 34/35 改 µs 计时消除抖动，`ARM_SMALL_SPEED_SCALE = 2.60`、`T ∈ [0.82, 2.20] s`，全程 `6.94 s → 3.39 s`（`max|e| ≤ 5.3°`）；② 大箱子抓取与放下统一走自动定时，`ARM_PATH_V_NOM = 0.32 m/s`、`T ∈ [1.15, 1.65] s`，全程 `~4.27 s`（`max|e1| ≤ 13.2°`）；③ 大箱子入口强制重置 `s_small_restore / s_rec_pick / s_base_pick_target` 防小箱子异常污染 |
 
 **485 是半双工一问一答**：本模块每个 tick（2 ms）只发一帧，J1/J2 交替 ⇒ 每台 250 Hz。
 不要改成同拍发两台（会撞总线）。
@@ -107,7 +111,7 @@ OFF --SET_MODE--> INIT --(两台都在线)--> DAMP / JOINT / HOLD / CART / TORQU
 | SET_DIR | i8 dir1,dir2 | ±1 |
 | SET_HOLD | — | 锁住当前位姿 |
 | SET_LIFT | f32 dz | 竖直抬 dz [m] |
-| SET_VACUUM | u8 | 真空阀（引脚未接，只置标志） |
+| SET_VACUUM | u8 | 机械臂吸盘继电器（`PE13` / `RELAY_OUT_PE13`，1=高电平吸合，0=低电平关闭） |
 | SET_PICK | gx,gy,h,dwell,press,speed | 下→压→停(吸)→抬回原点 |
 | SET_GO | gx,gy,h,speed,T | 当前位姿 → (gx,gy)，走完 HOLD |
 | SET_TRAJ | vmax,amax | 关节速度/加速度上限 |
@@ -845,3 +849,98 @@ FK / IK / 贝塞尔 / 前馈 / 保持律整条链路一致。
 
 **操作提醒**：臂停在**水平**位时烧录/断电会垂到 `q1<0` 触发 `FAULT 9`，
 **烧录前先摆到接近竖直**。
+---
+
+## 抓取方式注册表（必须保持解耦）
+
+| 编号 | 命令 | 方式 | 状态 | 代码位置 |
+|---|---|---|---|---|
+| **33** | CYCLE_GRASP | **大箱子 BIG** | ✅ 已实现、**定稿，不再改动** | rm_task.cpp → \case ARM_CMD_CYCLE_GRASP\ |
+| **39** | CYCLE_GRASP_SMALL | 小箱子 SMALL | ⏳ 预留，未实现（收到命令不动作） | \case ARM_CMD_CYCLE_GRASP_SMALL\ |
+
+### 大箱子（33）—— 当前参数
+
+| 项 | 值 | 宏 |
+|---|---|---|
+| 控制点抬高 | 0.10 m | h 默认（__cmd.f[0] <= 0 时） |
+| 下压量 | 1.5 mm | ARM_PICK_PRESS_DEFAULT |
+| 底座伸出 | 240 mm | ARM_BASE_X_PICK_M |
+| 底座回位 | 8 mm | ARM_BASE_X_POST_M |
+| 每段时长 | 按行程自动（0.20 m/s，1.5~2.6 s） | ARM_PATH_V_NOM / ARM_PATH_T_* |
+| 速度/时间覆盖 | cycle_grasp(h, dwell_ms, speed, T) | 均可显式传入 |
+
+### 小箱子（39）—— 加的时候怎么做
+
+1. **不改** case ARM_CMD_CYCLE_GRASP 里任何一行；
+2. 在 case ARM_CMD_CYCLE_GRASP_SMALL 里实现，建议：
+   - 单独一组参数（位姿 / h / press / 底座距离 / 吸喷时序）；
+   - 需要不同路径时，另写 Begin_Grasp_Approach_Small()；
+3. 主机侧：rm.cycle_grasp_small() 已加（当前会返回未实现）。
+
+### 为什么这样解耦
+
+- 两个命令**互不影响**：改小箱子永远不会碰到大箱子的参数与路径；
+- 大箱子已实测通过（抓取全程 lt=0，终点误差 0.4~0.8 mm），保持原样最稳；
+- 将来若要"自动判别大小箱子"，只需在 cmd 层按视觉/传感器结果选择发 33 还是 39。
+
+### 小箱子（39）—— 已实现（抓取位待标定）
+
+**与大箱子的关系：只有"抓取位"不同，其余全部相同**
+
+| 项 | 大箱子(33) | 小箱子(39) | 是否相同 |
+|---|---|---|---|
+| 初始位 | \ARM_INIT_Q1/Q2_DEFAULT\ | 同一个 | ✅ 相同 |
+| 抓取后位 | \ARM_HOME_Q1/Q2_DEFAULT\ | 同一个 | ✅ 相同 |
+| 底座伸出 | \ARM_BASE_X_PICK_M\ (240 mm) | 同一个 | ✅ 相同 |
+| 底座回位 | \ARM_BASE_X_POST_M\ (8 mm) | 同一个 | ✅ 相同 |
+| 控制点抬高 | 0.10 m | \ARM_SMALL_PICK_H\ (0.10) | ✅ 相同 |
+| 下压量 | 1.5 mm | \ARM_SMALL_PICK_PRESS\ (1.5 mm) | ✅ 相同 |
+| **抓取位** | \ARM_PICK_Q1/Q2_DEFAULT\ = (-0.3683, -0.7761) | **\ARM_SMALL_PICK_Q1/Q2\** = TODO | ❌ **不同（待标定）** |
+
+**标定小箱子抓取位只需要改两个宏**（rm_task.h）：
+
+`c
+#define ARM_SMALL_PICK_Q1       (-0.3683f)   /* TODO */
+#define ARM_SMALL_PICK_Q2       (-0.7761f)   /* TODO */
+`
+
+### 实现方式（为什么大箱子不用改）
+
+`c
+Arm_Cycle_Grasp_Small():
+  1. 保存 s_rec_pick_q1/q2（它们存的是大箱子的抓取位）
+  2. 临时改成 ARM_SMALL_PICK_Q1/Q2，置 s_small_restore = 1
+  3. 直接复用现有状态机：相位 20(等底座到位) -> 8(下探) -> 7(抬升)
+     （状态机读的是 s_rec_pick_*，所以自动走小箱子的点）
+  4. 相位 7 完成时，若 s_small_restore=1，把大箱子的值还回去
+`
+
+- 大箱子流程 s_small_restore 恒为 0 → 那个还原分支**永不执行** → 行为完全不变；
+- 大箱子 case 里的代码**一行未改**。
+
+### 上板自检
+
+| 步骤 | 期望 |
+|---|---|
+| \rm.cycle_grasp()\ (33) | 与大箱子改造前完全一致（抓取终点误差 <1 mm） |
+| \rm.cycle_grasp_small()\ (39) | 走同一套流程，落点 = \ARM_SMALL_PICK_Q1/Q2\ |
+| 标定新抓取位后 | 只改两个宏，重编译，行为立刻跟随 |
+
+---
+
+## 大箱子第 2 层放下（`Arm_Cycle_Place_L2`，命令号 41，2026-12-20）
+
+- 与地面放下 `Arm_Cycle_Place`（37）**共用同一套流程**（底座先伸出 → 贝塞尔下放保持吸合 → 到底稳平 `ARM_PLACE_SETTLE_MS=100ms` → 断 PE13 + 开 PE2 喷气 `120ms` → 抬回 `POST` → 底座缩回 `8mm`），仅替换放下位姿：
+  - `ARM_BIG_PLACE_L2_Q1 = 0.7569f`（`+43.37°`）
+  - `ARM_BIG_PLACE_L2_Q2 = -1.9078f`（`-109.31°`）
+  - 末端位置 `{A}` = `(0.3144, +0.1061) m`（`r = 0.3318 m`，`q1+q2 = -65.95°`，与地面放下 `-65.57°` 仅差 `0.38°`，高度高 `366 mm`）
+  - `ARM_BIG_PLACE_L2_BASE_X_M = 0.2205f`（相对车尾零点 `220.5 mm`）
+- **上板自检**：地面执行 `Arm_Cycle_Grasp`（33）吸起大箱子后，执行 `Arm_Cycle_Place_L2`（41），确认箱子平稳落到第 2 层且 `fault = 0`；再执行 `Arm_Cycle_Place`（37）确认地面放下不受影响。
+
+---
+
+## 极限竞速与上位机速度上限（2026-12-22）
+
+- **上位机速度上限打通**：新增 `ARM_HOST_SPEED_MAX = 1.50f m/s`（原硬限 `0.60 m/s`），`s_bz_vj_max = 6.8 rad/s`，`Begin_Grasp_Approach` 与小箱子 `phase 20/34` 均支持上位机传入 `__speed` 覆盖默认速度；`ARM_JOINT_VMAX_DEFAULT = 2.20 rad/s / AMAX = 7.00 rad/s²`。
+- **机械臂甜点参数**：`KP1/KD1 = 135/2.4`，`KP2/KD2 = 130/2.6`，`ARM_ERR_CLAMP = 0.130`，大箱子 `V_NOM = 0.80, T_MIN = 0.60, T_MAX = 0.90`，小箱子 `SPEED_SCALE = 4.30, JOINT_VMAX = 3.15, T_MIN = 0.40, T_MAX = 1.10`，放下稳平 `80 ms` + 喷气 `100 ms`（总驻留 `180 ms`），底座提前启动 `95 mm`、抬升 `65%` 时间（`76%` 高度）提前回缩。
+- **底座 X 极限档**（`gantry_task.h`）：`VMAX = 32.0 rad/s`（RS-05 24V 上限 `33`）、`AMAX = 180.0 rad/s²`、`SMOOTH_N = 25 (50 ms)`、`KP/KD = 45/1.8`。

@@ -143,6 +143,26 @@ uint32_t Debug_Get_Tx_Skip(void);
  */
 uint16_t Debug_Get_Frame_Size(void);
 
+/* ---- 自定义观测参数上报(与上位机 [KV] 协议对接,零配置跨工程通用) ---- */
+#define DEBUG_WATCH_MAX         8u      /* 最多同时观测 8 个自定义参数 */
+#define DEBUG_WATCH_NAME_MAX    16u     /* 参数名最长 15 字符 */
+#define DEBUG_WATCH_PERIOD_MS   50u     /* 自定义参数默认上报周期: 50 ms (20 Hz) */
+
+/**
+ * @brief 注册或更新一个浮点观测参数(任意 App 模块直接调用,上位机实时显示+画曲线)
+ */
+void Debug_Watch_Set_Float(const char *__name, float __val);
+
+/**
+ * @brief 注册或更新一个整型观测参数
+ */
+void Debug_Watch_Set_Int(const char *__name, int32_t __val);
+
+/**
+ * @brief 清空所有自定义观测参数
+ */
+void Debug_Watch_Clear(void);
+
 #ifdef __cplusplus
 }
 #endif

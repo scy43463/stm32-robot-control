@@ -87,9 +87,12 @@ include_directories(
         User/Device/motor/motor_YS
         User/App
         User/App/motor_task
+        User/App/suck
         User/App/laser
         User/App/relay
         User/App/stair
+        User/App/chassis_lift
+        User/App/platform_30cm
         User/Bsp/fault
         User/App/debug
         User/Bsp/rc

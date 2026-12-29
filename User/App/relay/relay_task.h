@@ -42,12 +42,22 @@ extern "C" {
 #define RELAY_PA2_GPIO_Port     GPIOA
 #define RELAY_PA2_Pin           GPIO_PIN_2
 
+/* 夹爪继电器:PE9(CubeMX 已配成 GPIO_Output 推挽、上电低电平 = 充气默认张开) */
+#define RELAY_PE9_GPIO_Port     GPIOE
+#define RELAY_PE9_Pin           GPIO_PIN_9
+
+/* 机械臂吸盘继电器:PE3(2026-12-22 由 PE13 迁移至 PE3; CubeMX 已配成 GPIO_Output 推挽、上电低电平) */
+#define RELAY_PE13_GPIO_Port    GPIOE
+#define RELAY_PE13_Pin          GPIO_PIN_3
+
 /* ---- 有效电平(每路独立可配)----
    1 = 低电平吸合;0 = 高电平吸合
-   ★ 本车继电器模块是**高电平触发** ⇒ 两路都填 0(吸合写高、断开写低)
-   ★ 高电平触发的额外好处:CubeMX 里 PA0/PA2 的初始电平是 Low ⇒ 上电即断开,没有毛刺 */
+   ★ 本车继电器模块是**高电平触发** ⇒ 填 0(吸合写高、断开写低)
+   ★ 高电平触发的额外好处:CubeMX 里 PA0/PA2/PE9/PE13 初始电平是 Low ⇒ 上电即断开,没有毛刺 */
 #define RELAY_PA0_ACTIVE_LOW    0
 #define RELAY_PA2_ACTIVE_LOW    0
+#define RELAY_PE9_ACTIVE_LOW    0
+#define RELAY_PE13_ACTIVE_LOW   0
 
 /* ---- 驱动方式 ----
    0 = 直接写 GPIO(当前:CubeMX 没打 RELAY_x 标签)
@@ -67,11 +77,13 @@ extern "C" {
  * 二、接口
  * ========================================================================== */
 
-/* 两路输出(与规格的 PA0 / PA2 一一对应) */
+/* 四路输出(PA0/PA2 = 上楼梯支撑; PE9 = 夹爪张开/闭合; PE13 = 机械臂吸盘) */
 typedef enum
 {
     RELAY_OUT_PA0 = 0,      /* 规格 PA0:状态 1~6、8~13 吸合 */
     RELAY_OUT_PA2,          /* 规格 PA2:状态 2~13 全程吸合 */
+    RELAY_OUT_PE9,          /* 夹爪 PE9:false=断开(充气默认张开), true=吸合(夹紧) */
+    RELAY_OUT_PE13,         /* 机械臂吸盘 PE13:false=断开(释放), true=吸合(抽真空吸取) */
     RELAY_OUT_NUM
 } Enum_Relay_Out;
 

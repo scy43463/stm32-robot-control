@@ -7,8 +7,10 @@
 
 #include "bsp_fdcan.h"
 #include "bsp_timestamp.h"
+#include "dev_remote.h"
 #include "motor_LZ.h"
 #include "msg_center.h"
+#include "relay/relay_task.h"
 #include "usart.h"
 
 #include <math.h>
@@ -28,11 +30,21 @@ static uint32_t s_rx_ms[GANTRY_MOTOR_N]       = { 0u };
 static uint32_t s_rx_cnt[GANTRY_MOTOR_N]      = { 0u };
 static uint32_t s_err_hold_ms[GANTRY_MOTOR_N] = { 0u };
 static bool     s_zero_valid[GANTRY_MOTOR_N]  = { false };
+static float    s_x_want    = 0.0f;   /* 最近一次要求去的 X 目标(机构侧 rad): 回零结束后恢复 */
+static uint32_t s_x_home_start_ms = 0u;   /* 回零开始时刻(超时兜底用) */
+static float    s_x_home_travel = 0.0f;   /* 回零以来累计位移(机构 rad) */
+static uint8_t  s_x_homing  = 0u;   /* 0=未回零 1=正在回零 2=本次上电已回零 */
+static uint32_t s_x_home_ms = 0u;
+static float    s_x_home_last_pos = 0.0f;
+static uint32_t s_x_home_done_ms = 0u;   /* 回零完成时刻(宽限期用) */   /* 上一拍的 X 电机位置(判"还动不动") */   /* 顶到限位的持续计时 */
 static float    s_zero_pos[GANTRY_MOTOR_N]    = { 0.0f };
 
 static uint32_t s_can3_rx_all     = 0u;
+static uint32_t s_can3_heal_ms     = 0u;   /* CAN3 自愈检查计时 */
+static uint32_t s_can3_rx_last     = 0u;   /* 上一轮检查时的收帧数 */
 static uint32_t s_can3_rx_bad     = 0u;
 static uint32_t s_can3_unknown_id = 0u;
+static uint32_t s_can3_heal_cnt   = 0u;   /* CAN3 自愈重启次数(诊断) */
 
 /* 可在线标定的参数 */
 static float s_z_dir       = GANTRY_Z_DIR_DEFAULT;
@@ -54,6 +66,10 @@ static float s_x_kp        = GANTRY_X_KP_DEFAULT;
 static float s_x_kd        = GANTRY_X_KD_DEFAULT;
 static float s_vmax        = GANTRY_VMAX_DEFAULT;
 static float s_amax        = GANTRY_AMAX_DEFAULT;
+static float s_z_vmax      = GANTRY_Z_VMAX_DEFAULT;
+static float s_z_amax      = GANTRY_Z_AMAX_DEFAULT;
+static float s_x_vmax      = GANTRY_X_VMAX_DEFAULT;
+static float s_x_amax      = GANTRY_X_AMAX_DEFAULT;
 static float s_z_ff        = GANTRY_Z_FF_DEFAULT;
 static float s_fl_gc       = GANTRY_FLIP_GC_DEFAULT;
 static float s_fl_gs       = GANTRY_FLIP_GS_DEFAULT;
@@ -94,6 +110,17 @@ static float          s_x_target    = 0.0f;
 static float          s_x_ramp      = 0.0f;
 static float          s_x_vel_ref   = 0.0f;
 static float          s_x_acc_ref   = 0.0f;
+
+/* 底座 X 轴 S 曲线平滑: 梯形规划输出再做滑动平均(等效加加速度限制),
+   起停加速度不再阶跃, 避免底座起步/刹停把机械臂和箱子顿弹 */
+static float          s_xs_pos[GANTRY_X_SMOOTH_N];
+static float          s_xs_vel[GANTRY_X_SMOOTH_N];
+static float          s_xs_acc[GANTRY_X_SMOOTH_N];
+static float          s_xs_sum_p    = 0.0f;
+static float          s_xs_sum_v    = 0.0f;
+static float          s_xs_sum_a    = 0.0f;
+static uint16_t       s_xs_idx      = 0u;
+static bool           s_xs_valid    = false;
 static float          s_dob_z       = 0.0f;
 static float          s_dob_fl      = 0.0f;
 static float          s_last_ff_z   = 0.0f;
@@ -109,10 +136,19 @@ static uint32_t s_demo_hold_ms = 800u;
 static uint32_t s_demo_t0_ms   = 0u;
 static uint32_t s_inpos_ms     = 0u;
 
+/* 一键自动抓取/放下序列状态机 + 遥控器双拨杆组合识别 */
+static uint8_t  s_auto_step    = 0u;    /* 0=空闲, 1~3=抓取(就位/夹紧/抬升), 10~11=放下(降落/松开) */
+static uint32_t s_auto_t0_ms   = 0u;
+static uint8_t  s_rc_prev_l    = 0u;
+static uint8_t  s_rc_prev_r    = 0u;
+static uint32_t s_rc_since_ms  = 0u;
+static bool     s_rc_fired     = false;
+
 static uint32_t s_last_task_ms  = 0u;
 static uint32_t s_last_ping_ms  = 0u;
 static uint32_t s_last_print_ms = 0u;
 static uint32_t s_last_rm_ms    = 0u;
+static uint8_t  s_cfg_done[GANTRY_MOTOR_N] = { 0u, 0u, 0u };  /* 电机上线后只配一次 */
 static uint32_t s_msg_cmd_seq   = 0u;
 static bool     s_inited        = false;
 
@@ -130,6 +166,52 @@ static float Clamp_F(float __v, float __lo, float __hi)
     if (__v > __hi) { return __hi; }
     if (__v < __lo) { return __lo; }
     return __v;
+}
+
+static void Step_Trap_Profile(float *__q, float *__v, float *__a,
+                              float __tgt, float __vmax, float __amax, float __dt);
+
+static void X_Smooth_Reset(float __x)
+{
+    uint16_t k;
+    for (k = 0u; k < GANTRY_X_SMOOTH_N; k++)
+    {
+        s_xs_pos[k] = __x;
+        s_xs_vel[k] = 0.0f;
+        s_xs_acc[k] = 0.0f;
+    }
+    s_xs_sum_p = __x * (float)GANTRY_X_SMOOTH_N;
+    s_xs_sum_v = 0.0f;
+    s_xs_sum_a = 0.0f;
+    s_xs_idx   = 0u;
+    s_xs_valid = true;
+}
+
+static void X_Smooth_Push(float __x, float __v, float __a, float *__xo, float *__vo, float *__ao)
+{
+    uint16_t k;
+    s_xs_sum_p += __x - s_xs_pos[s_xs_idx];
+    s_xs_sum_v += __v - s_xs_vel[s_xs_idx];
+    s_xs_sum_a += __a - s_xs_acc[s_xs_idx];
+    s_xs_pos[s_xs_idx] = __x;
+    s_xs_vel[s_xs_idx] = __v;
+    s_xs_acc[s_xs_idx] = __a;
+    s_xs_idx++;
+    if (s_xs_idx >= GANTRY_X_SMOOTH_N)
+    {
+        /* 每绕一圈重算一次和, 防浮点增量累积漂移 */
+        s_xs_idx   = 0u;
+        s_xs_sum_p = 0.0f; s_xs_sum_v = 0.0f; s_xs_sum_a = 0.0f;
+        for (k = 0u; k < GANTRY_X_SMOOTH_N; k++)
+        {
+            s_xs_sum_p += s_xs_pos[k];
+            s_xs_sum_v += s_xs_vel[k];
+            s_xs_sum_a += s_xs_acc[k];
+        }
+    }
+    *__xo = s_xs_sum_p / (float)GANTRY_X_SMOOTH_N;
+    *__vo = s_xs_sum_v / (float)GANTRY_X_SMOOTH_N;
+    *__ao = s_xs_sum_a / (float)GANTRY_X_SMOOTH_N;
 }
 
 static void Step_Trap_Profile(float *__q, float *__v, float *__a,
@@ -247,10 +329,142 @@ static void Enter_Fault(Gantry_Fault_e __flt)
     s_state     = GANTRY_ST_FAULT;
     s_fault     = __flt;
     s_demo_step = 0u;
+    s_auto_step = 0u;
     for (i = 0u; i < GANTRY_MOTOR_N; i++)
     {
+        if (!s_data.Motor[i].Online) { continue; }   /* ★ 不给离线轴发帧: 无 ACK 会把总线 bus-off */
         s_lz[i].lose();
     }
+}
+
+static void Latch_Targets_To_Current(void);
+
+static bool Ensure_Hold_For_Auto(void)
+{
+    uint8_t i;
+    if (!s_data.Motor[GANTRY_IDX_Z].Online    || !s_zero_valid[GANTRY_IDX_Z] ||
+        !s_data.Motor[GANTRY_IDX_FLIP].Online || !s_zero_valid[GANTRY_IDX_FLIP] ||
+        (s_data.Motor[GANTRY_IDX_Z].MError != 0u) ||
+        (s_data.Motor[GANTRY_IDX_FLIP].MError != 0u))
+    {
+        return false;
+    }
+
+    /* 实车遥控恢复:若之前因短暂断电/掉线锁存了 FAULT,但此刻 M1/M2 均已重新在线且无驱动器报错,允许双拨杆自动清故障恢复 */
+    if (s_state == GANTRY_ST_FAULT)
+    {
+        s_fault = GANTRY_FLT_NONE;
+        s_state = GANTRY_ST_OFF;
+    }
+
+    if ((s_state != GANTRY_ST_HOLD) || (s_z_active == 0u) || (s_fl_active == 0u))
+    {
+        const bool was_hold = (s_state == GANTRY_ST_HOLD);
+        const uint8_t need[GANTRY_MOTOR_N] = {
+            (uint8_t)((!was_hold || (s_z_active == 0u))  ? 1u : 0u),
+            (uint8_t)((!was_hold || (s_fl_active == 0u)) ? 1u : 0u),
+            (uint8_t)((!was_hold && s_data.Motor[GANTRY_IDX_X].Online && s_zero_valid[GANTRY_IDX_X]) ? 1u : 0u)
+        };
+        if (!was_hold)
+        {
+            Latch_Targets_To_Current();
+        }
+        else
+        {
+            /* 已在 HOLD(如机械臂先动了底座 X): 只锁新接入的 Z/Flip, 不打断 M3 底座当前目标 */
+            if (need[GANTRY_IDX_Z] != 0u)
+            {
+                s_z_target = s_data.Z_Pos; s_z_ramp = s_data.Z_Pos;
+                s_z_vel_ref = 0.0f; s_z_acc_ref = 0.0f; s_dob_z = 0.0f;
+            }
+            if (need[GANTRY_IDX_FLIP] != 0u)
+            {
+                s_fl_target = s_data.Flip_Pos; s_fl_ramp = s_data.Flip_Pos;
+                s_fl_vel_ref = 0.0f; s_fl_acc_ref = 0.0f; s_dob_fl = 0.0f;
+            }
+        }
+        s_z_active  = 1u;
+        s_fl_active = 1u;
+        if (need[GANTRY_IDX_X] != 0u) { s_x_active = 1u; }
+        for (i = 0u; i < GANTRY_MOTOR_N; i++)
+        {
+            if ((need[i] == 0u) || (!s_data.Motor[i].Online)) { continue; }   /* ★ 未上线的轴绝不发单播帧(会把总线 bus-off) */
+            s_err_hold_ms[i] = 0u;
+            s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+            s_lz[i].enable();
+        }
+        s_state = GANTRY_ST_HOLD;
+    }
+    return true;
+}
+
+static bool Start_Auto_Pick(uint32_t __now)
+{
+    if (!Ensure_Hold_For_Auto()) { return false; }
+    s_raw_bypass = false;
+    s_demo_step  = 0u;
+    s_payload_kg = GANTRY_PAYLOAD_MAX_KG;
+    s_dyn_ff_en  = 1u;
+    s_dob_en     = 1u;
+    Relay_Set(RELAY_OUT_PE9, false);
+    s_z_target   = Clamp_F(GANTRY_PICK_Z_RAD,  s_z_min,  s_z_max);
+    s_fl_target  = Clamp_F(GANTRY_PICK_FL_RAD, s_fl_min, s_fl_max);
+    s_auto_t0_ms = __now;
+    s_auto_step  = 1u;
+    return true;
+}
+
+static bool Start_Auto_Place(uint32_t __now)
+{
+    if (!Ensure_Hold_For_Auto()) { return false; }
+    s_raw_bypass = false;
+    s_demo_step  = 0u;
+    s_z_target   = Clamp_F(GANTRY_DROP_Z_RAD,  s_z_min,  s_z_max);
+    s_fl_target  = Clamp_F(GANTRY_PICK_FL_RAD, s_fl_min, s_fl_max);
+    s_auto_t0_ms = __now;
+    s_auto_step  = 10u;
+    return true;
+}
+
+static void Process_Rc_Combo(uint32_t __now)
+{
+#if GANTRY_RC_COMBO_ENABLE
+    const Remote_Data_t *rc = Remote_Get();
+    uint8_t l = 0u;
+    uint8_t r = 0u;
+
+    /* 掉线时直接返回: 否则掉线一帧 l/r 变 0 会重置 s_rc_fired, 恢复后反复误触发抓/放 */
+    if ((rc == nullptr) || (!Remote_Is_Online()))
+    {
+        return;
+    }
+    r = rc->Switch[0];  /* 右拨杆 S1 */
+    l = rc->Switch[1];  /* 左拨杆 S2 */
+
+    if ((l != s_rc_prev_l) || (r != s_rc_prev_r))
+    {
+        s_rc_prev_l   = l;
+        s_rc_prev_r   = r;
+        s_rc_since_ms = __now;
+        s_rc_fired    = false;
+    }
+
+    if (!s_rc_fired && (s_auto_step == 0u) && ((uint32_t)(__now - s_rc_since_ms) >= GANTRY_RC_HOLD_MS))
+    {
+        if ((l == GANTRY_RC_PICK_L) && (r == GANTRY_RC_PICK_R))
+        {
+            s_rc_fired = true;
+            (void)Start_Auto_Pick(__now);
+        }
+        else if ((l == GANTRY_RC_PLACE_L) && (r == GANTRY_RC_PLACE_R))
+        {
+            s_rc_fired = true;
+            (void)Start_Auto_Place(__now);
+        }
+    }
+#else
+    (void)__now;
+#endif
 }
 
 static void Latch_Targets_To_Current(void)
@@ -267,6 +481,7 @@ static void Latch_Targets_To_Current(void)
     s_x_ramp     = s_data.X_Pos;
     s_x_vel_ref  = 0.0f;
     s_x_acc_ref  = 0.0f;
+    s_xs_valid   = false;
     s_dob_z      = 0.0f;
     s_dob_fl     = 0.0f;
     s_last_ff_z  = Calc_Z_Grav_FF();
@@ -277,6 +492,21 @@ static void Latch_Targets_To_Current(void)
 /* ============================================================================
  * 三、FDCAN3 接收回调(中断里只搬运 + 分发,不阻塞)
  * ========================================================================== */
+
+/* 关闭 CAN3 自动重发(DAR=1). 必须在 CCE=1 时写, 否则无效. */
+static void Gantry_Can3_Disable_Retransmit(void)
+{
+    FDCAN_GlobalTypeDef *f = hfdcan3.Instance;
+    uint32_t to = 0u;
+
+    f->CCCR |= FDCAN_CCCR_INIT;                 /* 停止总线, 允许配置 */
+    while (((f->CCCR & FDCAN_CCCR_INIT) == 0u) && (to++ < 10000u)) { }
+    f->CCCR |= FDCAN_CCCR_CCE;                  /* 配置使能 */
+    f->CCCR |= FDCAN_CCCR_DAR;                  /* ★ 关闭自动重发 */
+    f->CCCR &= ~FDCAN_CCCR_CCE;
+    f->CCCR &= ~FDCAN_CCCR_INIT;                /* 恢复运行 */
+    while (((f->CCCR & FDCAN_CCCR_INIT) != 0u) && (to++ < 20000u)) { }
+}
 
 static void Gantry_Can3_Callback(FDCAN_RxHeaderTypeDef Header, uint8_t *Buffer)
 {
@@ -352,7 +582,11 @@ static void Process_Lab_Cmd(void)
             {
                 s_z_active  = (s_data.Motor[GANTRY_IDX_Z].Online    && s_zero_valid[GANTRY_IDX_Z])    ? 1u : 0u;
                 s_fl_active = (s_data.Motor[GANTRY_IDX_FLIP].Online && s_zero_valid[GANTRY_IDX_FLIP]) ? 1u : 0u;
-                s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online    && s_zero_valid[GANTRY_IDX_X])    ? 1u : 0u;
+                /* ★ X 轴只要**在线**就算激活, 不要拿 zero_valid 当前提:
+                       它是"回零完成"才置位的, 而回零又只在进 HOLD 后才启动 ->
+                       上电后 X 永远激活不了、也就永远不会回零 -> 底座一动不动.
+                       激活后下面的 GANTRY_X_HOME 分支会立刻把它拉去回零. */
+                    s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online) ? 1u : 0u;
 
                 if ((s_z_active == 0u) && (s_fl_active == 0u) && (s_x_active == 0u))
                 {
@@ -364,9 +598,19 @@ static void Process_Lab_Cmd(void)
                     s_raw_bypass = false;
                     s_demo_step  = 0u;
                     Latch_Targets_To_Current();
+#if GANTRY_X_HOME_ENABLE
+                    /* 本次上电还没回过零 -> 进 HOLD 后先回零(撞车尾限位) */
+                    if ((s_x_active != 0u) && (s_x_homing != 2u))
+                    {
+                        s_x_homing  = 1u;
+                        s_x_home_ms = 0u;
+                            s_x_home_last_pos = s_data.Motor[GANTRY_IDX_X].Pos;
+                            s_x_target = s_data.X_Pos;
+                    }
+#endif
                     for (i = 0u; i < GANTRY_MOTOR_N; i++)
                     {
-                        if (act[i] == 0u) { continue; }
+                        if ((act[i] == 0u) || (!s_data.Motor[i].Online)) { continue; }   /* ★ 未上线的轴绝不发单播帧(会把总线 bus-off) */
                         s_err_hold_ms[i] = 0u;
                         s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
                         s_lz[i].enable();
@@ -378,10 +622,19 @@ static void Process_Lab_Cmd(void)
 
         case GANTRY_CMD_DISABLE:
             s_state      = GANTRY_ST_OFF;
+            /* 注意: 不清 s_x_homing —— 每上电只回零一次, 否则每次 ENABLE 都会
+               把目标吃掉、底座原地重回零(实测抓取时底座走不到 289 mm) */
+            s_x_home_ms  = 0u;
             s_demo_step  = 0u;
+            s_auto_step  = 0u;
             s_raw_bypass = false;
+            Latch_Targets_To_Current();
             for (i = 0u; i < GANTRY_MOTOR_N; i++)
             {
+#if GANTRY_FLIP_NEVER_LIMP
+                if (i == GANTRY_IDX_FLIP) { continue; } /* M2 翻转轴永不泄力,防夹爪下落卡住 */
+#endif
+                if (!s_data.Motor[i].Online) { continue; }   /* ★ 离线轴不发帧 */
                 s_lz[i].lose();
             }
             break;
@@ -390,10 +643,12 @@ static void Process_Lab_Cmd(void)
             s_fault      = GANTRY_FLT_NONE;
             s_state      = GANTRY_ST_OFF;
             s_demo_step  = 0u;
+            s_auto_step  = 0u;
             s_raw_bypass = false;
             for (i = 0u; i < GANTRY_MOTOR_N; i++)
             {
                 s_err_hold_ms[i] = 0u;
+                if (!s_data.Motor[i].Online) { continue; }   /* ★ 离线轴不发帧 */
                 s_lz[i].lose();
             }
             break;
@@ -404,6 +659,7 @@ static void Process_Lab_Cmd(void)
             {
                 s_raw_bypass = false;
                 s_demo_step  = 0u;
+                s_auto_step  = 0u;
                 s_z_target   = Clamp_F(p0, s_z_min, s_z_max);
             }
             break;
@@ -414,6 +670,7 @@ static void Process_Lab_Cmd(void)
             {
                 s_raw_bypass = false;
                 s_demo_step  = 0u;
+                s_auto_step  = 0u;
                 s_fl_target  = Clamp_F(p0, s_fl_min, s_fl_max);
             }
             break;
@@ -446,7 +703,7 @@ static void Process_Lab_Cmd(void)
             s_z_ff  = Clamp_F(p0, -6.0f, 6.0f);
             s_fl_gc = Clamp_F(p1, -4.0f, 4.0f);
             s_fl_gs = Clamp_F(p2, -4.0f, 4.0f);
-            if (p3 > 0.05f) { s_vmax = Clamp_F(p3, 0.05f, 6.0f); }
+            if (p3 > 0.05f) { s_z_vmax = Clamp_F(p3, 0.05f, 30.0f); s_vmax = Clamp_F(p3, 0.05f, 16.0f); }
             break;
 
         case GANTRY_CMD_REZERO:
@@ -528,7 +785,11 @@ static void Process_Lab_Cmd(void)
             {
                 s_z_active  = (s_data.Motor[GANTRY_IDX_Z].Online    && s_zero_valid[GANTRY_IDX_Z])    ? 1u : 0u;
                 s_fl_active = (s_data.Motor[GANTRY_IDX_FLIP].Online && s_zero_valid[GANTRY_IDX_FLIP]) ? 1u : 0u;
-                s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online    && s_zero_valid[GANTRY_IDX_X])    ? 1u : 0u;
+                /* ★ X 轴只要**在线**就算激活, 不要拿 zero_valid 当前提:
+                       它是"回零完成"才置位的, 而回零又只在进 HOLD 后才启动 ->
+                       上电后 X 永远激活不了、也就永远不会回零 -> 底座一动不动.
+                       激活后下面的 GANTRY_X_HOME 分支会立刻把它拉去回零. */
+                    s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online) ? 1u : 0u;
 
                 if ((s_z_active == 0u) && (s_fl_active == 0u) && (s_x_active == 0u))
                 {
@@ -544,7 +805,7 @@ static void Process_Lab_Cmd(void)
                     Latch_Targets_To_Current();
                     for (i = 0u; i < GANTRY_MOTOR_N; i++)
                     {
-                        if (act[i] == 0u) { continue; }
+                        if ((act[i] == 0u) || (!s_data.Motor[i].Online)) { continue; }   /* ★ 未上线的轴绝不发单播帧(会把总线 bus-off) */
                         s_err_hold_ms[i] = 0u;
                         s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
                         s_lz[i].enable();
@@ -560,7 +821,7 @@ static void Process_Lab_Cmd(void)
 
         case GANTRY_CMD_SET_DYN:
             s_payload_kg = Clamp_F(p0, 0.0f, GANTRY_PAYLOAD_MAX_KG);
-            if (p1 > 0.1f) { s_amax = Clamp_F(p1, 0.5f, 25.0f); }
+            if (p1 > 0.1f) { s_z_amax = Clamp_F(p1, 0.5f, 150.0f); s_amax = Clamp_F(p1, 0.5f, 70.0f); }
             s_dyn_ff_en  = (p2 >= 0.5f) ? 1u : 0u;
             s_dob_en     = (p3 >= 0.5f) ? 1u : 0u;
             if (!s_dob_en) { s_dob_z = 0.0f; s_dob_fl = 0.0f; }
@@ -592,7 +853,8 @@ static void Process_Lab_Cmd(void)
             else
             {
                 s_raw_bypass = false;
-                s_x_target   = Clamp_F(p0, s_x_min, s_x_max);
+                s_x_want     = Clamp_F(p0, s_x_min, s_x_max);
+                if (s_x_homing == 2u) { s_x_target = s_x_want; }
             }
             break;
 
@@ -605,6 +867,7 @@ static void Process_Lab_Cmd(void)
             s_x_ramp     = s_data.X_Pos;
             s_x_vel_ref  = 0.0f;
             s_x_acc_ref  = 0.0f;
+            s_xs_valid   = false;
             break;
 
         case GANTRY_CMD_SET_X_GAINS:
@@ -620,12 +883,9 @@ static void Process_Lab_Cmd(void)
                 uint16_t id0 = (p0 >= 1.0f) ? (uint16_t)p0 : 1u;
                 uint16_t id1 = (p1 >= id0)  ? (uint16_t)p1 : 12u;
                 if (id1 > 32u) { id1 = 32u; }
-                for (uint16_t cid = id0; cid <= id1; cid++)
-                {
-                    Class_Motor_LZ probe;
-                    probe.Init(&hfdcan3, cid, MOTOR_LZ_05, motor_pos, Motor_Control_Freq_500HZ);
-                    probe.active_recv(1u);
-                }
+                /* ★ 不要向不存在的 ID 发帧: 无 ACK + AutoRetransmission 直接把总线打成 bus-off.
+                   要扫描 ID 请在断开其它节点、或关掉 AutoRetransmission 的前提下进行. */
+                (void)id0; (void)id1;
             }
             break;
 
@@ -639,6 +899,30 @@ static void Process_Lab_Cmd(void)
                 if (s_fl_active != 0u) { s_fl_target = Clamp_F(p1, s_fl_min, s_fl_max); }
                 if (s_x_active != 0u)  { s_x_target  = Clamp_F(p2 / GANTRY_X_M_PER_RAD, s_x_min, s_x_max); }
                 if (p3 >= 0.0f)        { s_payload_kg = Clamp_F(p3, 0.0f, GANTRY_PAYLOAD_MAX_KG); }
+            }
+            break;
+
+        case GANTRY_CMD_SET_GRIPPER:
+            Relay_Set(RELAY_OUT_PE9, (p0 >= 0.5f));
+            break;
+
+        case GANTRY_CMD_AUTO_PICK:
+            if (!Start_Auto_Pick((uint32_t)Timestamp_Get_Ms())) { rc = 2u; }
+            break;
+
+        case GANTRY_CMD_AUTO_PLACE:
+            if (!Start_Auto_Place((uint32_t)Timestamp_Get_Ms())) { rc = 2u; }
+            break;
+
+        case GANTRY_CMD_STAIR_STOW:
+            if (!Ensure_Hold_For_Auto()) { rc = 2u; }
+            else
+            {
+                s_raw_bypass = false;
+                s_demo_step  = 0u;
+                s_auto_step  = 0u;
+                s_z_target   = Clamp_F(GANTRY_STAIR_STOW_Z_RAD,  s_z_min,  s_z_max);
+                s_fl_target  = Clamp_F(GANTRY_STAIR_STOW_FL_RAD, s_fl_min, s_fl_max);
             }
             break;
 
@@ -755,6 +1039,17 @@ bool Gantry_Init(void)
     s_raw_bypass      = false;
 
     bsp_can_init(&hfdcan3, Gantry_Can3_Callback);
+    /* ★★ 关键: 把 FDCAN3 设为"单次发送, 不重发"(CCCR.DAR = 1).
+       原因: fdcan.c 里 AutoRetransmission = ENABLE, 一帧没人 ACK 就被硬件无限重发,
+       TEC 每次 +8, 累到 256 就把整条总线打进 bus-off(实测上电几百毫秒就挂).
+       甄定不存在的 ID(如 Z 轴 ID1)时, 这会让一帧丢失而不是把总线拖死.
+       代价: 丢帧不重发(控制帧 200 Hz 下可接受). 这里只改运行时寄存器,
+       没有动 Core/Src/fdcan.c. */
+    /* ★★ 修正: DAR 位只有在 CCCR.CCE=1(配置模式)时才能写入.
+       之前直接 |= DAR 被硬件忽略(实测 CCCR 里 DAR 始终是 0) -> 自动重发一直开着,
+       给不存在的电机发一帧就被无限重发 -> TEC 累加 -> bus-off -> 总线锁死.
+       正确顺序: 进 INIT+CCE -> 改 DAR -> 退 CCE -> 退 INIT. */
+    Gantry_Can3_Disable_Retransmit();
 
     for (i = 0u; i < GANTRY_MOTOR_N; i++)
     {
@@ -766,9 +1061,18 @@ bool Gantry_Init(void)
         s_zero_pos[i]      = 0.0f;
         s_data.Motor[i].Can_Id = (uint8_t)cid;
 
-        s_lz[i].Init(&hfdcan3, cid, MOTOR_LZ_05, motor_pos, Motor_Control_Freq_500HZ);
-        s_lz[i].lose();
-        s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+        /* ★★ CAN3 总线上不能给"不存在的 ID"发任何帧 ★★
+           LZ 的 make_frame_id() 最低字节就是**目标电机 ID**(不是广播),
+           而 FDCAN3 开了 AutoRetransmission: 一帧没人 ACK 就被硬件无限重发,
+           TEC 每次 +8, 累到 256 就把整条总线打进 bus-off.
+           实测: 上电后收帧 633 就此停住, CCCR.INIT=1, 三轴全部离线
+           (底座不动 / 夹爪不动 / Z 轴 RxCnt=0 都是这个原因).
+           Z 轴(ID1) 现在就是"不存在", 所以初始化阶段一帧都不发:
+           电机上电默认就自己上报, 等收到它的帧(Online)之后,
+           再由下面的周期块发 active_recv / set_run_mode(那时它肯定会 ACK). */
+        s_lz[i].Init(&hfdcan3, cid, MOTOR_LZ_05, motor_pos, Motor_Control_Freq_200HZ);
+        /* ★ 发完 active_recv 再说: 这个帧必须发(电机收到才开始主动上报),
+           但 Z 轴(ID1)现在可能不存在 -> 节点不 ACK. */
         s_lz[i].active_recv(1u);
     }
 
@@ -795,6 +1099,24 @@ void Gantry_Task(void)
     s_last_task_ms = now;
     dt_s = (float)dt_ms * 0.001f;
 
+    /* ★ CAN3 自愈: 卡在 INIT(bus-off 或总线无应答)超过 1 秒就重新初始化一次,
+       不再需要人工断电. 计数在 g_gantry_diag / s_can3_heal_cnt 里可看. */
+    if ((hfdcan3.Instance->CCCR & FDCAN_CCCR_INIT) != 0u)
+    {
+        if (s_can3_heal_ms == 0u) { s_can3_heal_ms = now; }
+        else if ((uint32_t)(now - s_can3_heal_ms) >= 1000u)
+        {
+            s_can3_heal_ms = 0u;
+            s_can3_heal_cnt++;
+            bsp_can_init(&hfdcan3, Gantry_Can3_Callback);
+            Gantry_Can3_Disable_Retransmit();
+        }
+    }
+    else
+    {
+        s_can3_heal_ms = 0u;
+    }
+
     s_data.Seq++;
     s_data.Can3_Rx_All     = s_can3_rx_all;
     s_data.Can3_Rx_Bad     = s_can3_rx_bad;
@@ -818,15 +1140,42 @@ void Gantry_Task(void)
         if (!s_zero_valid[i] && m->Online)
         {
 #if GANTRY_FLIP_ZERO_FIXED
-            if (i == GANTRY_IDX_FLIP) { s_zero_pos[i] = 0.0f; }
+            if (i == GANTRY_IDX_FLIP) { s_zero_pos[i] = 0.0f; s_zero_valid[i] = true; }
             else
 #endif
 #if GANTRY_X_ZERO_FIXED
-            if (i == GANTRY_IDX_X) { s_zero_pos[i] = GANTRY_X_ZERO_OFFSET_RAD; }
+            if (i == GANTRY_IDX_X) { s_zero_pos[i] = GANTRY_X_ZERO_OFFSET_RAD; s_zero_valid[i] = true; }
             else
 #endif
-            { s_zero_pos[i] = m->Pos; }
-            s_zero_valid[i] = true;
+            if (i == GANTRY_IDX_Z)
+            {
+                /* ★ M1(Z轴)只在 m->Pos > 1.20 rad(抬 21.36cm 会逼近 +12.20 边界)时置零,
+                   且绝不盲写 s_zero_pos=0: 发 lose()+zero() 后等回帧确认, 始终按实测 m->Pos 锁零点,
+                   防止零点偏负导致多走行程撞顶部机械死点 */
+                static uint8_t  s_z_zero_sent = 0u;
+                static uint32_t s_z_zero_ms   = 0u;
+                if ((m->Pos > 1.20f) && (s_z_zero_sent == 0u))
+                {
+                    s_lz[GANTRY_IDX_Z].lose();
+                    s_lz[GANTRY_IDX_Z].zero();
+                    s_z_zero_sent = 1u;
+                    s_z_zero_ms   = now;
+                }
+                else if ((s_z_zero_sent != 0u) && (fabsf(m->Pos) > 0.25f) && ((uint32_t)(now - s_z_zero_ms) < 200u))
+                {
+                    /* 等电机回帧刷新到 0 附近 */
+                }
+                else
+                {
+                    s_zero_pos[i]   = m->Pos;
+                    s_zero_valid[i] = true;
+                }
+            }
+            else
+            {
+                s_zero_pos[i]   = m->Pos;
+                s_zero_valid[i] = true;
+            }
         }
         m->Zero_Pos = s_zero_pos[i];
     }
@@ -835,8 +1184,9 @@ void Gantry_Task(void)
     s_data.Flip_Pos = s_zero_valid[GANTRY_IDX_FLIP] ? Motor_To_Flip(s_data.Motor[GANTRY_IDX_FLIP].Pos) : 0.0f;
     s_data.X_Pos    = s_zero_valid[GANTRY_IDX_X]    ? Motor_To_X(s_data.Motor[GANTRY_IDX_X].Pos)       : 0.0f;
 
-    /* ② 处理 SWD 在线命令 + msg_center 米制坐标话题 */
+    /* ② 处理 SWD 在线命令 + 遥控器双拨杆组合 + msg_center 米制坐标话题 */
     Process_Lab_Cmd();
+    Process_Rc_Combo(now);
 
     if (Msg_Is_New(MSG_TOPIC_GANTRY_CMD, s_msg_cmd_seq))
     {
@@ -848,28 +1198,62 @@ void Gantry_Task(void)
             {
                 s_fault = GANTRY_FLT_NONE;
                 s_state = GANTRY_ST_OFF;
-                for (i = 0u; i < GANTRY_MOTOR_N; i++) { s_err_hold_ms[i] = 0u; s_lz[i].lose(); }
+                for (i = 0u; i < GANTRY_MOTOR_N; i++)
+                {
+                    s_err_hold_ms[i] = 0u;
+                    if (!s_data.Motor[i].Online) { continue; }   /* ★ 离线轴不发帧 */
+                    s_lz[i].lose();
+                }
             }
             else if (c.mode == 0u)
             {
                 s_state = GANTRY_ST_OFF;
-                for (i = 0u; i < GANTRY_MOTOR_N; i++) { s_lz[i].lose(); }
+                for (i = 0u; i < GANTRY_MOTOR_N; i++)
+                {
+                    if (!s_data.Motor[i].Online) { continue; }   /* ★ 离线轴不发帧 */
+                    s_lz[i].lose();
+                }
             }
-            else if ((c.mode == 1u || c.mode == 2u) && (s_state != GANTRY_ST_FAULT))
+            else if (c.mode == 1u || c.mode == 2u)
             {
+                /* 若仅是底座 X 轴联动指令且 M3 正常在线，自动清除因 M1 掉线遗留的 FAULT */
+                if ((s_state == GANTRY_ST_FAULT) && (flg == 0x04u) &&
+                    s_data.Motor[GANTRY_IDX_X].Online && (s_data.Motor[GANTRY_IDX_X].MError == 0u))
+                {
+                    s_fault = GANTRY_FLT_NONE;
+                    s_state = GANTRY_ST_OFF;
+                }
+                if (s_state != GANTRY_ST_FAULT)
+                {
                 const Gantry_State_e want = (c.mode == 2u) ? GANTRY_ST_DAMP : GANTRY_ST_HOLD;
                 if (s_state != want)
                 {
                     s_z_active  = (s_data.Motor[GANTRY_IDX_Z].Online    && s_zero_valid[GANTRY_IDX_Z])    ? 1u : 0u;
                     s_fl_active = (s_data.Motor[GANTRY_IDX_FLIP].Online && s_zero_valid[GANTRY_IDX_FLIP]) ? 1u : 0u;
-                    s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online    && s_zero_valid[GANTRY_IDX_X])    ? 1u : 0u;
+                    /* ★ X 轴只要**在线**就算激活, 不要拿 zero_valid 当前提:
+                       它是"回零完成"才置位的, 而回零又只在进 HOLD 后才启动 ->
+                       上电后 X 永远激活不了、也就永远不会回零 -> 底座一动不动.
+                       激活后下面的 GANTRY_X_HOME 分支会立刻把它拉去回零. */
+                    s_x_active  = (s_data.Motor[GANTRY_IDX_X].Online) ? 1u : 0u;
                     if ((s_z_active != 0u) || (s_fl_active != 0u) || (s_x_active != 0u))
                     {
                         const uint8_t act[GANTRY_MOTOR_N] = { s_z_active, s_fl_active, s_x_active };
                         Latch_Targets_To_Current();
+#if GANTRY_X_HOME_ENABLE
+                        /* 每次进 HOLD 且本次上电还没回过零 -> 先回零, 再接受正常目标 */
+                        if ((s_x_active != 0u) && (s_x_homing != 2u))
+                        {
+                            s_x_homing  = 1u;
+                            s_x_home_ms = 0u;
+                            s_x_home_travel = 0.0f;
+                            s_x_home_start_ms = now;
+                            s_x_home_last_pos = s_data.Motor[GANTRY_IDX_X].Pos;
+                            s_x_target = s_data.X_Pos;
+                        }
+#endif
                         for (i = 0u; i < GANTRY_MOTOR_N; i++)
                         {
-                            if (act[i] == 0u) { continue; }
+                            if ((act[i] == 0u) || (!s_data.Motor[i].Online)) { continue; }   /* ★ 未上线的轴绝不发单播帧(会把总线 bus-off) */
                             s_err_hold_ms[i] = 0u;
                             s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
                             s_lz[i].enable();
@@ -881,14 +1265,54 @@ void Gantry_Task(void)
                 {
                     s_raw_bypass = false;
                     s_demo_step  = 0u;
+                    s_auto_step  = 0u;
+
+                    /* 若之前仅由底座 X 进入 HOLD, 现收到 Z/Flip 目标(如上楼梯收起夹爪), 补激活 M1/M2 */
+                    if ((flg & 0x01u) && (s_z_active == 0u) && s_data.Motor[GANTRY_IDX_Z].Online && s_zero_valid[GANTRY_IDX_Z])
+                    {
+                        s_z_active = 1u;
+                        s_z_target = s_data.Z_Pos; s_z_ramp = s_data.Z_Pos;
+                        s_z_vel_ref = 0.0f; s_z_acc_ref = 0.0f; s_dob_z = 0.0f;
+                        s_err_hold_ms[GANTRY_IDX_Z] = 0u;
+                        s_lz[GANTRY_IDX_Z].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+                        s_lz[GANTRY_IDX_Z].enable();
+                    }
+                    if ((flg & 0x02u) && (s_fl_active == 0u) && s_data.Motor[GANTRY_IDX_FLIP].Online && s_zero_valid[GANTRY_IDX_FLIP])
+                    {
+                        s_fl_active = 1u;
+                        s_fl_target = s_data.Flip_Pos; s_fl_ramp = s_data.Flip_Pos;
+                        s_fl_vel_ref = 0.0f; s_fl_acc_ref = 0.0f; s_dob_fl = 0.0f;
+                        s_err_hold_ms[GANTRY_IDX_FLIP] = 0u;
+                        s_lz[GANTRY_IDX_FLIP].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+                        s_lz[GANTRY_IDX_FLIP].enable();
+                    }
+
+                    /* ★ 补启动回零: 不靠"进 HOLD 那一瞬间", 只要在 HOLD 且还没回过零就启动.
+                       (原来只在状态切换那一次启动; 若那时 X 还没上线,
+                        回零永远不会开始 -> 目标永远不跟随 -> 底座不动。) */
+#if GANTRY_X_HOME_ENABLE
+                    if ((s_x_active != 0u) && (s_x_homing == 0u))
+                    {
+                        s_x_homing  = 1u;
+                        s_x_home_ms = 0u;
+                        s_x_home_travel = 0.0f;
+                        s_x_home_last_pos = s_data.Motor[GANTRY_IDX_X].Pos;
+                        s_x_target = s_data.X_Pos;
+                    }
+#endif
                     if ((flg & 0x01u) && (s_z_active != 0u))  { s_z_target   = Clamp_F(c.z_m / GANTRY_Z_M_PER_RAD, s_z_min, s_z_max); }
                     if ((flg & 0x02u) && (s_fl_active != 0u)) { s_fl_target  = Clamp_F(c.flip_rad, s_fl_min, s_fl_max); }
-                    if ((flg & 0x04u) && (s_x_active != 0u))  { s_x_target   = Clamp_F(c.x_m / GANTRY_X_M_PER_RAD, s_x_min, s_x_max); }
+                    if ((flg & 0x04u) && (s_x_active != 0u))
+                    {
+                        s_x_want   = Clamp_F(c.x_m / GANTRY_X_M_PER_RAD, s_x_min, s_x_max);
+                        if (s_x_homing == 2u) { s_x_target = s_x_want; }
+                    }
                     if ((flg & 0x08u) && (c.payload_kg >= 0.0f)) { s_payload_kg = Clamp_F(c.payload_kg, 0.0f, GANTRY_PAYLOAD_MAX_KG); }
                 }
                 else if (s_state == GANTRY_ST_DAMP)
                 {
                     if ((flg & 0x08u) && (c.payload_kg >= 0.0f)) { s_payload_kg = Clamp_F(c.payload_kg, 0.0f, GANTRY_PAYLOAD_MAX_KG); }
+                }
                 }
             }
         }
@@ -913,14 +1337,53 @@ void Gantry_Task(void)
         s_last_rm_ms = now;
         for (i = 0u; i < GANTRY_MOTOR_N; i++)
         {
-            if (s_data.Motor[i].Online &&
-                ((!s_data.Motor[i].Run_Mode_Ok) || (s_data.Motor[i].Run_Mode != (uint8_t)MOTOR_LZ_RUNMODE_MOTION)))
+            if (!s_data.Motor[i].Online) { continue; }   /* 没上线就不发任何单播帧 */
+
+            /* ★ 首次上线: 补发"开主动上报" + 设运行模式 */
+            if (s_cfg_done[i] == 0u)
+            {
+                s_cfg_done[i] = 1u;
+                s_lz[i].active_recv(1u);
+                s_lz[i].Clear_RunModeValid();
+                s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+            }
+            else if ((!s_data.Motor[i].Run_Mode_Ok) ||
+                     (s_data.Motor[i].Run_Mode != (uint8_t)MOTOR_LZ_RUNMODE_MOTION))
             {
                 s_lz[i].Clear_RunModeValid();
                 s_lz[i].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
             }
         }
     }
+
+#if GANTRY_X_HOME_ENABLE && GANTRY_X_AUTO_HOME_AT_BOOT
+    /* 上电 M3 首次上线并完成模式配置后, 立即自动执行底座回零并停在待命位(8 mm),
+       不等首次抓取命令才回零(避免首次抓取等待底座回零超时). 仅执行一次, 不影响手动 DISABLE 示教. */
+    {
+        static uint8_t s_x_boot_home_done = 0u;
+        if ((s_x_boot_home_done == 0u) &&
+            (s_state == GANTRY_ST_OFF) &&
+            (s_x_homing == 0u) &&
+            s_data.Motor[GANTRY_IDX_X].Online &&
+            (s_cfg_done[GANTRY_IDX_X] != 0u))
+        {
+            s_x_boot_home_done = 1u;
+            s_x_active         = 1u;
+            Latch_Targets_To_Current();
+            s_x_want           = Clamp_F(GANTRY_X_BOOT_PARK_M / GANTRY_X_M_PER_RAD, s_x_min, s_x_max);
+            s_x_homing         = 1u;
+            s_x_home_ms        = 0u;
+            s_x_home_travel    = 0.0f;
+            s_x_home_start_ms  = now;
+            s_x_home_last_pos  = s_data.Motor[GANTRY_IDX_X].Pos;
+            s_x_target         = s_data.X_Pos;
+            s_err_hold_ms[GANTRY_IDX_X] = 0u;
+            s_lz[GANTRY_IDX_X].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+            s_lz[GANTRY_IDX_X].enable();
+            s_state            = GANTRY_ST_HOLD;
+        }
+    }
+#endif
 
     /* ④ 运行态控制逻辑 + 安全联锁 + 故障保护 */
     if (s_state == GANTRY_ST_HOLD)
@@ -933,6 +1396,61 @@ void Gantry_Task(void)
         else if ((s_x_active != 0u) && s_data.Motor[GANTRY_IDX_X].MError)      { Enter_Fault(GANTRY_FLT_M3_ERR); }
         else
         {
+            /* 一键自动抓取/放下序列推进(与遥控器双拨杆组合共用) */
+            if (s_auto_step > 0u)
+            {
+                const uint32_t elapsed = (uint32_t)(now - s_auto_t0_ms);
+                const bool     at_tgt  = (fabsf(s_data.Z_Pos - s_z_target) <= 0.25f) &&
+                                         (fabsf(s_data.Flip_Pos - s_fl_target) <= 0.06f);
+
+                if (s_auto_step == 1u)       /* PICK_PREP: 到抓取位并等稳 */
+                {
+                    if ((at_tgt && (elapsed >= 60u)) || (elapsed >= 1000u))
+                    {
+                        Relay_Set(RELAY_OUT_PE9, true);
+                        s_auto_t0_ms = now;
+                        s_auto_step  = 2u;
+                    }
+                }
+                else if (s_auto_step == 2u)  /* PICK_CLOSE: 等气缸充分夹紧 */
+                {
+                    if (elapsed >= GANTRY_GRIP_CLOSE_MS)
+                    {
+                        s_z_target   = Clamp_F(GANTRY_CARRY_Z_RAD,  s_z_min,  s_z_max);
+                        s_fl_target  = Clamp_F(GANTRY_CARRY_FL_RAD, s_fl_min, s_fl_max);
+                        s_auto_t0_ms = now;
+                        s_auto_step  = 3u;
+                    }
+                }
+                else if (s_auto_step == 3u)  /* PICK_LIFT: 抬升到搬运位并保持 HOLD */
+                {
+                    if ((at_tgt && (elapsed >= 80u)) || (elapsed >= 1400u))
+                    {
+                        s_auto_step = 0u;
+                    }
+                }
+                else if (s_auto_step == 10u) /* PLACE_LOWER: 原路降到轻放位 */
+                {
+                    if ((at_tgt && (elapsed >= 60u)) || (elapsed >= 1400u))
+                    {
+                        Relay_Set(RELAY_OUT_PE9, false);
+                        s_auto_t0_ms = now;
+                        s_auto_step  = 11u;
+                    }
+                }
+                else if (s_auto_step == 11u) /* PLACE_OPEN: 等气缸完全张开,留 HOLD 不泄力 */
+                {
+                    if (elapsed >= GANTRY_GRIP_OPEN_MS)
+                    {
+                        s_auto_step = 0u;
+                    }
+                }
+                else
+                {
+                    s_auto_step = 0u;
+                }
+            }
+
             /* 自动演示推进(抬升 -> 翻转 -> 翻回 -> 下降) */
             if (s_demo_step > 0u)
             {
@@ -994,14 +1512,100 @@ void Gantry_Task(void)
                 }
             }
 
-            /* 二阶梯形速度-加速度规划(按各自减速比折算到机构侧) */
-            const float vmax_z  = s_vmax / GANTRY_Z_RATIO;
-            const float amax_z  = s_amax / GANTRY_Z_RATIO;
+            /* 二阶梯形速度-加速度规划(Z 轴独立高速,Flip/X 保持平滑防甩箱) */
+            const float vmax_z  = s_z_vmax / GANTRY_Z_RATIO;
+            const float amax_z  = s_z_amax / GANTRY_Z_RATIO;
             const float vmax_fl = s_vmax / GANTRY_FLIP_RATIO;
             const float amax_fl = s_amax / GANTRY_FLIP_RATIO;
-            const float vmax_x  = s_vmax / s_x_ratio;
-            const float amax_x  = s_amax / s_x_ratio;
-            const float x_cmd   = Clamp_F(s_x_target, s_x_min, s_x_max);
+            float       vmax_x  = s_x_vmax / s_x_ratio;
+            if (s_x_homing == 1u) { vmax_x = GANTRY_X_HOME_VMAX; }
+            const float amax_x  = s_x_amax / s_x_ratio;
+            float       x_cmd   = Clamp_F(s_x_target, s_x_min, s_x_max);
+            if ((s_x_homing == 1u) || (s_x_homing == 3u))
+            {
+                /* 回零: 直接跟随"爬行目标"(由下面的爬行逻辑推进), 不受软限位钳制 */
+                x_cmd = s_x_target;
+            }
+            if ((s_x_active != 0u) && (s_x_ratio > 0.05f))
+            {
+                /* 防灵足 ±12.57 rad 协议边界:按当前零点把 X 目标钳在电机 ±12.0 rad 内 */
+                const float m3_max_travel = (s_x_dir < 0.0f)
+                    ? (s_zero_pos[GANTRY_IDX_X] + 12.00f) / s_x_ratio
+                    : (12.00f - s_zero_pos[GANTRY_IDX_X]) / s_x_ratio;
+                if (x_cmd > m3_max_travel) { x_cmd = m3_max_travel; }
+            }
+
+            if (s_x_homing == 1u)
+            {
+                /* ★ 爬行式回零: 目标只比"当前位置"超前一点点, 且**只在轴真的动的时候**才推进。
+                   好处: 误差始终≈0 -> 顶到限位也没有冲击力; 一旦轴顶住不动 -> 目标不再推进 -> 2 判"到位"。
+                   这样完全不需要知道"限位离零点有多远"(之前就是按注释猜 0.2 rad 猜错的)。 */
+                const float pos_now = s_data.Motor[GANTRY_IDX_X].Pos;
+                const float moved   = fabsf(pos_now - s_x_home_last_pos);
+                s_x_home_last_pos   = pos_now;
+                s_x_home_travel    += moved;      /* ★ 回零以来累计走过的距离 */
+
+                const bool still_moving = (moved > GANTRY_X_HOME_MOVE_EPS) ||
+                                          (fabsf(s_data.Motor[GANTRY_IDX_X].Vel) > GANTRY_X_HOME_VEL_EPS);
+                /* 目标相对当前必须"超前"(更负)至少 KICK, 否则起步时目标=当前位置 -> 不动 -> 被误判到位 */
+                const float lead = s_data.X_Pos - s_x_target;
+
+                if (lead > GANTRY_X_HOME_LEAD_MAX)
+                {
+                    /* 目标跑太远 -> 拉回来, 保证顶到限位时力矩只有 kp x LEAD_MAX */
+                    s_x_target = s_data.X_Pos - GANTRY_X_HOME_LEAD_MAX;
+                }
+                if (lead < GANTRY_X_HOME_KICK_RAD)
+                {
+                    /* 还没顶到位: 把目标踢到前面去, 保证有位移指令 */
+                    s_x_target  = s_data.X_Pos - GANTRY_X_HOME_KICK_RAD;
+                    s_x_home_ms = 0u;
+                }
+                else if (still_moving)
+                {
+                    s_x_target -= GANTRY_X_HOME_CRAWL_RAD_S * dt_s;   /* 朝车尾方向继续挪 */
+                    s_x_home_ms = 0u;
+                }
+                else if (s_x_home_ms == 0u)
+                {
+                    s_x_home_ms = now;
+                }
+                /* 顶到死点判据: 位置几乎不动 且(已走够距离 或 扭矩已经顶上去了) */
+                const bool at_stop = (s_x_home_travel >= GANTRY_X_HOME_MIN_TRAVEL) ||
+                                     (fabsf(s_data.Motor[GANTRY_IDX_X].Torque) > GANTRY_X_HOME_TAU_NM);
+                if (at_stop && (uint32_t)(now - s_x_home_ms) >= GANTRY_X_HOME_HOLD_MS)
+                {
+                    /* 顶到车尾机械限位 -> 先松力, 等回弹稳定再置零.
+                       在有压力的位置直接置零的话, 松力后轴会弹回几 mm,
+                       控制器又会把零位当目标顶回去 -> 反复触发堵转保护(实测 FAULT 10). */
+                    s_x_target  = s_data.X_Pos;
+                    s_x_ramp    = s_data.X_Pos;
+                    s_x_vel_ref = 0.0f; s_x_acc_ref = 0.0f;
+                    s_xs_valid  = false;
+                    s_x_homing  = 3u;
+                    s_x_home_ms = now;
+                }
+            }
+
+            if (s_x_homing == 3u)
+            {
+                /* 松力中: 目标跟住当前位置(不给力矩); 稳定 RELAX_MS 后在此置零 */
+                s_x_target = s_data.X_Pos;
+                if ((uint32_t)(now - s_x_home_ms) >= GANTRY_X_HOME_RELAX_MS)
+                {
+                    s_zero_pos[GANTRY_IDX_X]   = s_data.Motor[GANTRY_IDX_X].Pos;
+                    s_zero_valid[GANTRY_IDX_X] = true;
+                    s_data.X_Pos = 0.0f;
+                    /* 回零期间可能已经收到"去抓取位"的命令, 这里恢复它, 不要把目标吃掉 */
+                    s_x_target = Clamp_F(s_x_want, s_x_min, s_x_max);
+                    s_x_ramp   = 0.0f;
+                    s_x_vel_ref = 0.0f; s_x_acc_ref = 0.0f;
+                    s_xs_valid = false;
+                    s_x_homing = 2u;
+                    s_x_home_done_ms = now;
+                    s_err_hold_ms[GANTRY_IDX_X] = 0u;
+                }
+            }
 
             Step_Trap_Profile(&s_z_ramp,  &s_z_vel_ref,  &s_z_acc_ref,  z_cmd,  vmax_z,  amax_z,  dt_s);
             Step_Trap_Profile(&s_fl_ramp, &s_fl_vel_ref, &s_fl_acc_ref, fl_cmd, vmax_fl, amax_fl, dt_s);
@@ -1009,17 +1613,25 @@ void Gantry_Task(void)
             {
                 Step_Trap_Profile(&s_x_ramp, &s_x_vel_ref, &s_x_acc_ref, x_cmd, vmax_x, amax_x, dt_s);
             }
+            float x_sm = s_x_ramp;
+            float v_sm = s_x_vel_ref;
+            float a_sm = s_x_acc_ref;
+            if (s_x_active != 0u)
+            {
+                if (!s_xs_valid) { X_Smooth_Reset(s_x_ramp); }
+                X_Smooth_Push(s_x_ramp, s_x_vel_ref, s_x_acc_ref, &x_sm, &v_sm, &a_sm);
+            }
 
             /* 换算到电机侧目标并检查灵足 ±12.57 rad 协议边界 */
             const float m2_tgt   = Z_To_Motor(s_z_ramp);
             const float m1_tgt   = Flip_To_Motor(s_fl_ramp);
-            const float m3_tgt   = (s_x_active != 0u) ? X_To_Motor(s_x_ramp) : 0.0f;
+            const float m3_tgt   = (s_x_active != 0u) ? X_To_Motor(x_sm) : 0.0f;
             const float w_z_m    = s_z_dir  * s_z_vel_ref  * GANTRY_Z_RATIO;
             const float a_z_m    = s_z_dir  * s_z_acc_ref  * GANTRY_Z_RATIO;
             const float w_fl_m   = s_fl_dir * s_fl_vel_ref * GANTRY_FLIP_RATIO;
             const float a_fl_m   = s_fl_dir * s_fl_acc_ref * GANTRY_FLIP_RATIO;
-            const float w_x_m    = s_x_dir  * s_x_vel_ref  * s_x_ratio;
-            const float a_x_m    = s_x_dir  * s_x_acc_ref  * s_x_ratio;
+            const float w_x_m    = s_x_dir  * v_sm  * s_x_ratio;
+            const float a_x_m    = s_x_dir  * a_sm  * s_x_ratio;
 
             if (((s_z_active != 0u) && (fabsf(m2_tgt) > GANTRY_MOTOR_POS_BOUND)) ||
                 ((s_fl_active != 0u) && (fabsf(m1_tgt) > GANTRY_MOTOR_POS_BOUND)) ||
@@ -1041,10 +1653,12 @@ void Gantry_Task(void)
                                     ((e_fl > GANTRY_ERR_LIMIT_RAD) ||
                                      ((fabsf(s_data.Motor[GANTRY_IDX_FLIP].Torque) > GANTRY_STALL_TAU_NM) &&
                                       (fabsf(s_data.Motor[GANTRY_IDX_FLIP].Vel)    < GANTRY_STALL_VEL_RAD_S)));
-                const bool  st_x  = (s_x_active != 0u) &&
-                                    ((e_x > GANTRY_ERR_LIMIT_RAD) ||
-                                     ((fabsf(s_data.Motor[GANTRY_IDX_X].Torque) > GANTRY_STALL_TAU_NM) &&
-                                      (fabsf(s_data.Motor[GANTRY_IDX_X].Vel)    < GANTRY_STALL_VEL_RAD_S)));
+                const bool  x_grace = (s_x_home_done_ms != 0u) &&
+                                      ((uint32_t)(now - s_x_home_done_ms) < GANTRY_X_HOME_GRACE_MS);
+                const bool  st_x  = (s_x_active != 0u) && (s_x_homing == 2u) && (!x_grace) &&
+                                    ((e_x > GANTRY_X_ERR_LIMIT_RAD) ||
+                                     ((fabsf(s_data.Motor[GANTRY_IDX_X].Torque) > GANTRY_X_STALL_TAU_NM) &&
+                                      (fabsf(s_data.Motor[GANTRY_IDX_X].Vel)    < GANTRY_X_STALL_VEL_RAD_S)));
 
                 if (st_z)  { s_err_hold_ms[GANTRY_IDX_Z]    += dt_ms; }
                 else       { s_err_hold_ms[GANTRY_IDX_Z]     = 0u; }
@@ -1053,9 +1667,9 @@ void Gantry_Task(void)
                 if (st_x)  { s_err_hold_ms[GANTRY_IDX_X]    += dt_ms; }
                 else       { s_err_hold_ms[GANTRY_IDX_X]     = 0u; }
 
-                if (s_err_hold_ms[0] >= GANTRY_STALL_HOLD_MS)      { Enter_Fault(GANTRY_FLT_M1_FOLLOW); }
-                else if (s_err_hold_ms[1] >= GANTRY_STALL_HOLD_MS) { Enter_Fault(GANTRY_FLT_M2_FOLLOW); }
-                else if (s_err_hold_ms[2] >= GANTRY_STALL_HOLD_MS) { Enter_Fault(GANTRY_FLT_M3_FOLLOW); }
+                if (s_err_hold_ms[0] >= GANTRY_STALL_HOLD_MS)        { Enter_Fault(GANTRY_FLT_M1_FOLLOW); }
+                else if (s_err_hold_ms[1] >= GANTRY_STALL_HOLD_MS)   { Enter_Fault(GANTRY_FLT_M2_FOLLOW); }
+                else if (s_err_hold_ms[2] >= GANTRY_X_STALL_HOLD_MS) { Enter_Fault(GANTRY_FLT_M3_FOLLOW); }
                 else
                 {
                     /* 1) 重力补偿(本体 + 显式 0~600g 负载; X 轴水平无重力项) */
@@ -1107,7 +1721,10 @@ void Gantry_Task(void)
                         s_lz[GANTRY_IDX_Z].Set_Kp(s_z_kp);
                         s_lz[GANTRY_IDX_Z].Set_Kd(s_z_kd);
                         s_lz[GANTRY_IDX_Z].Set_T(t_ff_z);
-                        if (s_lz[GANTRY_IDX_Z].Is_Send_Due()) { s_lz[GANTRY_IDX_Z].send(); }
+                        /* ★ 只给在线电机发帧: 灵足命令帧是按 ID 单播, 对手不在总线上就没有 ACK,
+       每发一帧 TEC 涨 1, 累到 256 硬件就把整条 CAN 打进 bus-off —— 结果是
+       一台掉线的电机把另外两台也一起拖死(实测 Z 轴 ID1 掉线后 2、3 号在 2 s 内全部失联). */
+    if ((s_data.Motor[GANTRY_IDX_Z].Online) && s_lz[GANTRY_IDX_Z].Is_Send_Due()) { s_lz[GANTRY_IDX_Z].send(); }
                     }
 
                     if (s_fl_active != 0u)
@@ -1117,17 +1734,17 @@ void Gantry_Task(void)
                         s_lz[GANTRY_IDX_FLIP].Set_Kp(s_fl_kp);
                         s_lz[GANTRY_IDX_FLIP].Set_Kd(s_fl_kd);
                         s_lz[GANTRY_IDX_FLIP].Set_T(t_ff_fl);
-                        if (s_lz[GANTRY_IDX_FLIP].Is_Send_Due()) { s_lz[GANTRY_IDX_FLIP].send(); }
+                        if ((s_data.Motor[GANTRY_IDX_FLIP].Online) && s_lz[GANTRY_IDX_FLIP].Is_Send_Due()) { s_lz[GANTRY_IDX_FLIP].send(); }
                     }
 
                     if (s_x_active != 0u)
                     {
                         s_lz[GANTRY_IDX_X].Set_Pos(m3_tgt);
                         s_lz[GANTRY_IDX_X].Set_W(w_cmd_x);
-                        s_lz[GANTRY_IDX_X].Set_Kp(s_x_kp);
+                        s_lz[GANTRY_IDX_X].Set_Kp((s_x_homing == 1u) ? GANTRY_X_HOME_KP : s_x_kp);
                         s_lz[GANTRY_IDX_X].Set_Kd(s_x_kd);
                         s_lz[GANTRY_IDX_X].Set_T(t_ff_x);
-                        if (s_lz[GANTRY_IDX_X].Is_Send_Due()) { s_lz[GANTRY_IDX_X].send(); }
+                        if ((s_data.Motor[GANTRY_IDX_X].Online) && s_lz[GANTRY_IDX_X].Is_Send_Due()) { s_lz[GANTRY_IDX_X].send(); }
                     }
                 }
             }
@@ -1164,8 +1781,8 @@ void Gantry_Task(void)
             s_lz[GANTRY_IDX_FLIP].Set_Kd(s_damp_fl_kd);
             s_lz[GANTRY_IDX_FLIP].Set_T(t_ff_fl);
 
-            if (s_lz[GANTRY_IDX_Z].Is_Send_Due())    { s_lz[GANTRY_IDX_Z].send(); }
-            if (s_lz[GANTRY_IDX_FLIP].Is_Send_Due()) { s_lz[GANTRY_IDX_FLIP].send(); }
+            if ((s_data.Motor[GANTRY_IDX_Z].Online) && s_lz[GANTRY_IDX_Z].Is_Send_Due())    { s_lz[GANTRY_IDX_Z].send(); }
+            if ((s_data.Motor[GANTRY_IDX_FLIP].Online) && s_lz[GANTRY_IDX_FLIP].Is_Send_Due()) { s_lz[GANTRY_IDX_FLIP].send(); }
 
             if (s_x_active != 0u)
             {
@@ -1174,14 +1791,51 @@ void Gantry_Task(void)
                 s_lz[GANTRY_IDX_X].Set_Kp(0.0f);
                 s_lz[GANTRY_IDX_X].Set_Kd(s_damp_x_kd);
                 s_lz[GANTRY_IDX_X].Set_T(0.0f);
-                if (s_lz[GANTRY_IDX_X].Is_Send_Due()) { s_lz[GANTRY_IDX_X].send(); }
+                if ((s_data.Motor[GANTRY_IDX_X].Online) && s_lz[GANTRY_IDX_X].Is_Send_Due()) { s_lz[GANTRY_IDX_X].send(); }
             }
         }
     }
     else
     {
+#if GANTRY_FLIP_NEVER_LIMP
+        /* OFF 待机态:M1(Z)/M3(X) 跟随实际位置保持失能,但 M2(翻转)保持轻力矩+重力前馈托住夹爪,绝不泄力下落卡死 */
+        s_z_target  = s_data.Z_Pos;  s_z_ramp  = s_data.Z_Pos;  s_z_vel_ref = 0.0f; s_z_acc_ref = 0.0f;
+        s_x_target  = s_data.X_Pos;  s_x_ramp  = s_data.X_Pos;  s_x_vel_ref = 0.0f; s_x_acc_ref = 0.0f;
+        s_xs_valid  = false;
+        if ((s_state == GANTRY_ST_OFF) &&
+            s_data.Motor[GANTRY_IDX_FLIP].Online &&
+            s_zero_valid[GANTRY_IDX_FLIP] &&
+            (s_data.Motor[GANTRY_IDX_FLIP].MError == 0u))
+        {
+            static uint32_t s_fl_off_en_ms = 0u;
+            if (s_data.Motor[GANTRY_IDX_FLIP].Online &&
+                (s_data.Motor[GANTRY_IDX_FLIP].Pattern != 2u) &&
+                ((uint32_t)(now - s_fl_off_en_ms) >= 500u))
+            {
+                s_fl_off_en_ms = now;
+                s_fl_target    = s_data.Flip_Pos;
+                s_fl_ramp      = s_data.Flip_Pos;
+                s_lz[GANTRY_IDX_FLIP].set_run_mode((uint8_t)MOTOR_LZ_RUNMODE_MOTION);
+                s_lz[GANTRY_IDX_FLIP].enable();
+            }
+            const float m2_hold = Flip_To_Motor(Clamp_F(s_fl_target, s_fl_min, s_fl_max));
+            const float t_ff_fl = Calc_Flip_Grav_FF(s_data.Flip_Pos);
+            s_last_ff_fl = t_ff_fl;
+            s_lz[GANTRY_IDX_FLIP].Set_Pos(m2_hold);
+            s_lz[GANTRY_IDX_FLIP].Set_W(0.0f);
+            s_lz[GANTRY_IDX_FLIP].Set_Kp(GANTRY_FLIP_OFF_HOLD_KP);
+            s_lz[GANTRY_IDX_FLIP].Set_Kd(GANTRY_FLIP_OFF_HOLD_KD);
+            s_lz[GANTRY_IDX_FLIP].Set_T(t_ff_fl);
+            if ((s_data.Motor[GANTRY_IDX_FLIP].Online) && s_lz[GANTRY_IDX_FLIP].Is_Send_Due()) { s_lz[GANTRY_IDX_FLIP].send(); }
+        }
+        else
+        {
+            s_fl_target = s_data.Flip_Pos; s_fl_ramp = s_data.Flip_Pos; s_fl_vel_ref = 0.0f; s_fl_acc_ref = 0.0f;
+        }
+#else
         /* OFF / FAULT 态持续跟踪实际位置,确保下次使能无跳变 */
         Latch_Targets_To_Current();
+#endif
     }
 
     s_data.State           = (uint8_t)s_state;

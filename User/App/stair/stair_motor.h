@@ -81,6 +81,20 @@ extern "C" {
    暂时降到 4.5(配合 slot 翻倍);确认能跑通后可逐步往回收(≤ 最短槽需要的角速度)。 */
 #define STAIR_TARGET_RAMP_RAD_S     4.5f
 
+/* ★ 二阶梯形平滑轨迹(2026-12-10 比赛提速档 8.82s MuJoCo 实测验证):
+   1 = 启用速度+加速度受限的二阶平滑规划(抑制灵足 RS-05 启停电流尖峰,防 E10);
+   0 = 回退到原版一阶固定斜坡 STAIR_TARGET_RAMP_RAD_S (4.5 rad/s)。 */
+#define STAIR_MOTOR_TRAP_EN         1
+#define STAIR_TRAP_VMAX_DEFAULT     15.50f  /* [rad/s] 爬梯丝滑提速档限速(峰值 8.81/17 Nm,缩短 S3/S6/S9/S12 抬腿等待) */
+#define STAIR_TRAP_AMAX_DEFAULT     76.00f  /* [rad/s^2] 爬梯二阶规划限加速度 */
+#define STAIR_TRAP_S14_VMAX         10.50f  /* [rad/s] S14 平台同步柔着陆降落限速 */
+#define STAIR_TRAP_S14_AMAX         45.00f  /* [rad/s^2] S14 平台同步降落限加速度 */
+
+/* ★ 预留 IMU 俯仰闭环调平开关(当前按用户要求关闭 = 0,以后接好 IMU 改 1 即可启用):
+   启用后由上层每拍调用 Stair_Motor_Set_Pitch_Trim(trim_rad) 注入前后腿差动微调。 */
+#define STAIR_IMU_PITCH_LEVEL_EN    0
+#define STAIR_IMU_PITCH_TRIM_MAX    0.70f   /* [rad] 俯仰调平最大腿长微调(≈ ±32 mm) */
+
 /* 防暴冲(2026-11-14):斜坡起点与**实际位置**差超过它 ⇒ 先把斜坡同步到实际位置。
    作用:①失能后腿掉了/被手掰过时不会"一步跳 7 rad"导致过流(E10);
         ②实测 1/2 号若目标瞬间跳到 7.08 会直接堵转过载,必须靠这个"慢慢喂"才跟得上。
@@ -172,6 +186,27 @@ void Stair_Motor_Hold_All(void);
 
 /** @brief 4 台都到位? */
 bool Stair_Motor_All_In_Position(void);
+
+/**
+ * @brief 按自定义容差判 4 台到位(且二阶规划已到终点);供优化版紧衔接切态使用
+ */
+bool Stair_Motor_All_In_Position_Tol(float __pos_tol_rad, float __w_tol_rad_s);
+
+/**
+ * @brief 动态设置二阶梯形规划的限速/限加速度(仅 STAIR_MOTOR_TRAP_EN == 1 生效)
+ */
+void Stair_Motor_Set_Trap_Limits(float __vmax_rad_s, float __amax_rad_s2);
+
+/**
+ * @brief S14 同步降落对齐:把四腿规划起点拉齐到当前四腿平均高度并清零初速,像电梯同步落地
+ */
+void Stair_Motor_Sync_Descent_Start(void);
+
+/**
+ * @brief 预留 IMU 俯仰调平微调量接口 [rad](后腿 -trim、前腿 +trim)
+ * @note STAIR_IMU_PITCH_LEVEL_EN == 0 时固定忽略为 0;以后启用 IMU 时改宏为 1 即可生效
+ */
+void Stair_Motor_Set_Pitch_Trim(float __trim_rad);
 
 /** @brief 4 台都在线且零点已抓? */
 bool Stair_Motor_All_Ready(void);

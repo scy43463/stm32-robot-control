@@ -36,12 +36,16 @@
 #include "gantry_task.h"
 #include "arm_task.h"
 #include "debug_task.h"     //调试遥测(串口 → 上位机)
-#include "laser/laser_task.h"  //激光测距(PLS-A60,USART10 19200)
+#include "laser/laser_task.h"
+#include "suck/suck_io.h"   /* PE2/PE3 改作 GPIO 输出驱动吸盘继电器(串口10 保留) */  //激光测距(PLS-A60,USART10 19200)
+#include "suck/zp_servo.h"  /* 众灵 ZP 总线舵机(USART1 / PA9, 115200 8N1) */
 #include "stair/stair_motor.h" //腿部 LZ 上层 + 绝对位置环(FDCAN2)
 #include "relay/relay_task.h"  //上楼梯两路继电器(PA0/PA2)
 #include "stair/stair_switch.h"//上楼梯拨杆组合识别
 #include "stair/stair_ch1.h"   //上楼梯 ch1 接管
 #include "stair/stair_climb.h" //上楼梯状态机
+#include "chassis_lift/chassis_lift.h"//底盘四腿独立抬升/降落状态机(上位机解耦调用)
+#include "platform_30cm/platform_30cm.h"//上/下 30cm 高台独立解耦状态机(上位机解耦调用)
 #include "usbd_cdc_if.h"    //USB CDC 发送(日志控制台用)
 
 /* ---- 各子系统 ---- */
@@ -171,8 +175,9 @@ extern "C" void Robot_Init(void)
 #endif
 
 #if ROBOT_UPPER_BODY_ONLY
-    /* 上装综合模式:机械臂(RS485+FDCAN2) + 龙门架三轴(FDCAN3)同时初始化 */
+    /* 上装综合模式:机械臂(RS485+FDCAN2) + 龙门架三轴(FDCAN3) + 夹爪继电器(PE9) */
     Power_5V_Enable(true);
+    Relay_Init();
     (void)Arm_Init();
     (void)Gantry_Init();
     return;
@@ -204,7 +209,11 @@ extern "C" void Robot_Init(void)
     BSP_SPI_Init(&hspi2, nullptr);
     bmi088_init_ok = BMI088_Init();
 
+#if !ROBOT_HAVE_GANTRY
     imu_ext_init_ok = Imu_Ext_Init();   /* second IMU: bind FDCAN3 + active mode */
+#else
+    imu_ext_init_ok = false;            /* FDCAN3 归龙门架 M1/M2/M3 使用,不让第二 IMU 改写 FDCAN3 过滤器 */
+#endif
     Imu_Init();     /* 姿态解算:初始化 EKF(设备 BMI088 上面已初始化) */
     Chassis_Init(); /* 底盘解算:几何参数 + 麦轮装配表 */
     Gimbal_Init();  /* 云台:关节角控制(电机分配见 robot_def.h) */
@@ -293,6 +302,8 @@ extern "C" void Robot_Init(void)
     /* 2.14) 激光测距(PLS-A60 / PLS-K-60,USART10 = PE2/PE3,19200 8N1)
        注意:PE2/PE3 原来是光电找零,CHASSIS_PHOTO_ENABLE 已置 0 让给串口 */
     Laser_Init();
+    Suck_IO_Init();   /* 把 USART10 的 PE2/PE3 抢过来做输出(吸盘继电器) */
+    Zp_Servo_Init();  /* 众灵 ZP 总线舵机(USART1 / PA9, 115200 8N1) */
     Log_Printf(LOG_LEVEL_INFO, "laser: init ok (usart10 19200)");
 
     /* 2.14b) 腿部 LZ(灵足 rs-05 ×4,FDCAN2)+ 绝对位置环
@@ -314,7 +325,18 @@ extern "C" void Robot_Init(void)
 
     /* 2.14f) 上楼梯状态机(14 步 + 结束/中止);默认 IDLE,两路断开 */
     Stair_Climb_Init();
-    Log_Printf(LOG_LEVEL_INFO, "stair: climb state machine init ok (IDLE)");
+    Chassis_Lift_Init();
+    Platform_30cm_Init();
+    Log_Printf(LOG_LEVEL_INFO, "stair: climb + chassis_lift + platform_30cm init ok (IDLE)");
+
+#if ROBOT_HAVE_GANTRY
+    /* 2.14g) 龙门架三轴(FDCAN3: M1=Z, M2=Flip, M3=X) + 夹爪继电器(PE9),与底盘/上楼梯物理隔离共存 */
+    (void)Gantry_Init();
+#endif
+#if ROBOT_HAVE_ARM
+    /* 2.14h) 机械臂(USART2 RS485: J1/J2 6014),整机模式下不抢占 CAN2(留给上楼梯四腿) */
+    (void)Arm_Init();
+#endif
 
     /* 2.15) 调试台:按需上电就打开 5V(见 robot_def.h 的 POWER_5V_ON_AT_BOOT) */
 #if POWER_5V_ON_AT_BOOT
@@ -335,26 +357,52 @@ extern "C" void Robot_Task(void)
 {
     /* 子系统"跑一拍":IMU 按 1ms 周期读;Flash 推进状态机(完成/超时都在里面) */
     /* BMI088_Task() 已交给 IMU 任务(1kHz);这里不再调 */
-    W25Q64_Task();
-    Buzzer_Task();      /* 处理 Buzzer_Beep() 的自动停止 */
-    WS2812_Task();      /* WS2812 发送超时保护 */
-    Laser_Task();       /* 激光测距:非阻塞状态机(开模块 → 测量 → 解析) */
+
+    /* ★ 分频: 本任务周期 2 ms, 但下面这些"慢业务"根本不需要 500 Hz。
+       原来它们每拍都跑, 实测每 2 ms 挤了 ~10 个子系统, 空闲时就超时 ~6 次/秒,
+       把同一任务里的 机械臂/龙门架 也拖得一顿一顿(500 Hz 日志里速度反复掉到 0)。
+       这里让纯外设(Flash/蜂鸣器/灯/激光/继电器)按 100 Hz 跑, 楼梯与机械臂/龙门架保持 500 Hz。 */
+    static uint8_t s_slow_div = 0u;
+    const bool     slow_tick  = ((s_slow_div++ % 5u) == 0u);
+    if (slow_tick)
+    {
+        W25Q64_Task();
+        Buzzer_Task();      /* 处理 Buzzer_Beep() 的自动停止 */
+        WS2812_Task();      /* WS2812 发送超时保护 */
+        Laser_Task();       /* 激光测距:非阻塞状态机(开模块 → 测量 → 解析) */
+        Relay_Task();       /* 继电器:每拍幂等重写期望电平(100 Hz 足够) */
+        Zp_Servo_Task();    /* 众灵 ZP 总线舵机:有新指令才发 USART1, 平时零开销 */
+        Log_Task();         /* 日志落盘(内部已限速,100 Hz 足够) */
+        Power_Task();       /* 电压检测(内部限速 100 Hz) */
+        power_voltage = Power_Get_Voltage();
+        log_full      = Log_Is_Full();
+        log_dropped   = Log_Get_Dropped_Bytes();
+        /* 阻塞式 ADC 轮询调试量迁到 100 Hz, 避免每 2 ms 拖慢 500 Hz 机械臂/龙门架/爬梯 */
+        adc1_mv       = BSP_ADC_Get_Mv_Average(&hadc1, 2);
+        mcu_temp_c    = BSP_ADC_Get_Temperature();
+    }
     Stair_Motor_Task(); /* 腿部 LZ:抓零点 → 限幅 → 下发 Pos/Kp/Kd → 判到位 */
-    Relay_Task();       /* 上楼梯继电器:每拍幂等重写期望电平 */
     Stair_Switch_Task();/* 上楼梯拨杆组合识别(2,2)/(1,1) 按住 1 s */
     Stair_Climb_Task(); /* 上楼梯状态机:目标表 / 继电器 / ch1 / 参数档 */
+    Chassis_Lift_Task();/* 底盘四腿独立抬升/降落(订阅 MSG_TOPIC_CHASSIS_LIFT, 平时零开销) */
+    Platform_30cm_Task();/* 上/下 30cm 高台(订阅 MSG_TOPIC_PLATFORM_30CM, 平时零开销) */
+#if ROBOT_HAVE_GANTRY
+    Gantry_Task();      /* 龙门架三轴(FDCAN3) + 夹爪(PE9) 500 Hz 共存 */
+#endif
+#if ROBOT_HAVE_ARM
+    Arm_Task();         /* 机械臂(RS485) 500 Hz 共存 */
+#endif
 
     Timestamp_Update(); /* 长时间戳:软件计回绕(1 小时才可能用到一次) */
 
-    /* 日志落盘(内部限速 1 条/ms) + 电压检测(内部限速 100Hz) */
     /* 设备推进 Remote_Task()/Referee_Task() 已交给 CMD 任务(100Hz);这里只读状态做调试量 */
     minipc_online      = MiniPC_Is_Online();
     minipc_rx          = MiniPC_Get()->Rx_Frames;
-    referee_online   = Referee_Is_Online();
-    referee_rx       = Referee_Get()->Rx_Frames;
-    referee_hp       = Referee_Get()->Hp;
-    referee_stage_s  = Referee_Get_Stage_Remain();
-    referee_progress = Referee_Get()->Game_Progress;
+    referee_online     = Referee_Is_Online();
+    referee_rx         = Referee_Get()->Rx_Frames;
+    referee_hp         = Referee_Get()->Hp;
+    referee_stage_s    = Referee_Get_Stage_Remain();
+    referee_progress   = Referee_Get()->Game_Progress;
     /* ---- 决策层:裁判系统 → robot → chassis/gimbal/highRise ----
        ★ 本车不用裁判系统(2026-11-13 确认) ⇒ ROBOT_USE_REFEREE_GATE = 0,
          永远允许运动;避免"裁判在线但比赛没开始"把底盘锁死(摇杆推不动)。 */
@@ -372,13 +420,7 @@ extern "C" void Robot_Task(void)
 
     rc_online    = Remote_Is_Online();
     rc_rx_count  = Remote_Get_Rx_Count();
-    Log_Task();
-    Power_Task();
-    power_voltage = Power_Get_Voltage();
-    log_full      = Log_Is_Full();
-    log_dropped   = Log_Get_Dropped_Bytes();
 
-    /* ADC 调试量:每拍刷新,调试器直接看 */
     /* RTOS 诊断:每 500ms 刷一次,调试器直接看(卡死/任务消失时最先看这几个) */
     {
         static uint32_t s_diag_ms = 0u;
@@ -389,9 +431,6 @@ extern "C" void Robot_Task(void)
             RTOS_Update_Diagnostics();
         }
     }
-
-    adc1_mv    = BSP_ADC_Get_Mv_Average(&hadc1, 2);
-    mcu_temp_c = BSP_ADC_Get_Temperature();
 
     /* ---- 现在可以点灯了,例如:心跳/状态指示 ---- */
     /* WS2812_Set_All(0, 0, 8);  WS2812_Show(); */

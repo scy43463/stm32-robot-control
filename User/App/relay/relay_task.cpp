@@ -26,23 +26,19 @@ static bool s_inited = false;
 
 static bool Relay_Is_Active_Low(Enum_Relay_Out __idx)
 {
-#if RELAY_PA0_ACTIVE_LOW
     if (__idx == RELAY_OUT_PA0)
     {
-        return true;
+        return (RELAY_PA0_ACTIVE_LOW != 0);
     }
-#else
-    if (__idx == RELAY_OUT_PA0)
+    if (__idx == RELAY_OUT_PA2)
     {
-        return false;
+        return (RELAY_PA2_ACTIVE_LOW != 0);
     }
-#endif
-
-#if RELAY_PA2_ACTIVE_LOW
-    return true;
-#else
-    return false;
-#endif
+    if (__idx == RELAY_OUT_PE9)
+    {
+        return (RELAY_PE9_ACTIVE_LOW != 0);
+    }
+    return (RELAY_PE13_ACTIVE_LOW != 0);
 }
 
 static void Relay_Write_Pin(Enum_Relay_Out __idx, bool __on)
@@ -57,10 +53,20 @@ static void Relay_Write_Pin(Enum_Relay_Out __idx, bool __on)
         port = RELAY_PA0_GPIO_Port;
         pin  = RELAY_PA0_Pin;
     }
-    else
+    else if (__idx == RELAY_OUT_PA2)
     {
         port = RELAY_PA2_GPIO_Port;
         pin  = RELAY_PA2_Pin;
+    }
+    else if (__idx == RELAY_OUT_PE9)
+    {
+        port = RELAY_PE9_GPIO_Port;
+        pin  = RELAY_PE9_Pin;
+    }
+    else
+    {
+        port = RELAY_PE13_GPIO_Port;
+        pin  = RELAY_PE13_Pin;
     }
 
     /* 吸合 = (低有效 ? 低 : 高);断开反之 */
@@ -157,13 +163,17 @@ static void Relay_Bench_Tick(uint32_t __now_ms)
 
 void Relay_Init(void)
 {
-    s_on[RELAY_OUT_PA0] = false;
-    s_on[RELAY_OUT_PA2] = false;
+    s_on[RELAY_OUT_PA0]  = false;
+    s_on[RELAY_OUT_PA2]  = false;
+    s_on[RELAY_OUT_PE9]  = false;
+    s_on[RELAY_OUT_PE13] = false;
     s_inited = true;
 
-    /* 上电默认断开(规格"非上楼梯断开") */
+    /* 上电默认断开(PA0/PA2 非上楼梯断开; PE9 夹爪张开; PE13 吸盘关闭) */
     Relay_Apply(RELAY_OUT_PA0, false);
     Relay_Apply(RELAY_OUT_PA2, false);
+    Relay_Apply(RELAY_OUT_PE9, false);
+    Relay_Apply(RELAY_OUT_PE13, false);
 }
 
 void Relay_Task(void)
@@ -180,8 +190,10 @@ void Relay_Task(void)
     /* (临时测试模式的调用已注释,见文件上方"三、临时测试模式") */
 
     /* 每拍无条件重写期望电平:幂等,防被别处改掉/上电毛刺 */
-    Relay_Write_Pin(RELAY_OUT_PA0, s_on[RELAY_OUT_PA0]);
-    Relay_Write_Pin(RELAY_OUT_PA2, s_on[RELAY_OUT_PA2]);
+    Relay_Write_Pin(RELAY_OUT_PA0,  s_on[RELAY_OUT_PA0]);
+    Relay_Write_Pin(RELAY_OUT_PA2,  s_on[RELAY_OUT_PA2]);
+    Relay_Write_Pin(RELAY_OUT_PE9,  s_on[RELAY_OUT_PE9]);
+    Relay_Write_Pin(RELAY_OUT_PE13, s_on[RELAY_OUT_PE13]);
 }
 
 void Relay_Set(Enum_Relay_Out __idx, bool __on)
@@ -202,6 +214,8 @@ void Relay_All_Off(void)
 {
     Relay_Apply(RELAY_OUT_PA0, false);
     Relay_Apply(RELAY_OUT_PA2, false);
+    Relay_Apply(RELAY_OUT_PE9, false);
+    Relay_Apply(RELAY_OUT_PE13, false);
 }
 
 void Relay_Apply_Stair_State(uint8_t __state)

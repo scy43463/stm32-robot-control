@@ -38,6 +38,10 @@ extern "C" {
    ★ 若方向反(车往后走),把本值取负 */
 #define STAIR_FORWARD_SPEED     0.4f
 
+/* 优化版(STAIR_CLIMB_OPT_V2)分段底盘速度斜坡 [m/s^2] */
+#define STAIR_CH1_ACCEL_MPS2    6.5f    /* 起步加速斜坡(防 S2 翘头) */
+#define STAIR_CH1_DECEL_MPS2    7.0f    /* 减速斜坡(进入抬升态柔和降速) */
+
 /* 台架标定用:1 = 强制进入"接管-自动前进"(忽略上层设置的 mode),只用于标定,测完改 0 */
 #define STAIR_CH1_BENCH_FORCE_AUTO  0
 
@@ -57,6 +61,15 @@ void Stair_Ch1_Init(void);
 
 /** @brief 设置接管模式(状态机在进入第二部分/结束/中止时调) */
 void Stair_Ch1_Set_Mode(Enum_Stair_Ch1_Mode __mode);
+
+/**
+ * @brief 设置 AUTO 模式下的目标前进速度 [m/s](用于分段调速:前进态快、抬升态柔和前推)
+ * @note 默认 STAIR_FORWARD_SPEED;在 STAIR_CH1_APPLY 内按斜坡平滑逼近
+ */
+void Stair_Ch1_Set_Auto_Speed(float __vx_mps);
+
+/** @brief 读当前设定的 AUTO 目标前进速度 [m/s] */
+float Stair_Ch1_Get_Auto_Speed(void);
 
 /** @brief 当前接管模式 */
 Enum_Stair_Ch1_Mode Stair_Ch1_Get_Mode(void);

@@ -6,6 +6,16 @@
 #ifndef LASER_TASK_H
 #define LASER_TASK_H
 
+/* ============================================================================
+ * ★ LASER_ENABLE = 0 : 整个激光测距模块停用
+ *   原因: PE2/PE3 (USART10 的 RX/TX) 要改配成普通 GPIO 输出去驱动继电器.
+ *   CubeMX 重新生成后 huart10 / MX_USART10_UART_Init 会消失, 本文件里所有
+ *   HAL_UART_xxx(&huart10) 都会编译不过, 所以用这个开关把实现整体关掉;
+ *   对外的 API 保留(返回"无数据"), 这样 debug_task 等调用方不用改.
+ *   要恢复激光: 把下面改成 1, 并在 CubeMX 里把 PE2/PE3 配回 USART10.
+ * ========================================================================== */
+#define LASER_ENABLE            0
+
 #include <stdbool.h>
 #include <stdint.h>
 

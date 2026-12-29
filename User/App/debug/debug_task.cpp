@@ -20,7 +20,6 @@
 #include "dev_bmi088.h"        /* BMI088_Is_Online / Get_Error_Count / acc_conf */
 #include "dev_electric.h"      /* PE2/PE3 两路光电输入 */
 #include "dev_remote.h"        /* 遥控器/键鼠:在线 + 原始杆量/拨杆/鼠标/键盘 */
-#include "dev_bmi088.h"
 #include "bsp_flash.h"          /* FLASH_LOG_ADDR */
 #include "math_support.h"       /* MATH_RPM_TO_RADPS */
 
@@ -78,6 +77,22 @@ static char s_txt[128];
 static uint8_t s_pid_txt[192];
 static uint8_t s_pid_txt7[192] __attribute__((section(".AXI_SRAM"), aligned(32)));
 static uint8_t s_pid_txt10[192] __attribute__((section(".AXI_SRAM"), aligned(32)));
+
+/* 自定义观测参数表([KV] 协议上报,无注册时零开销) */
+typedef struct
+{
+    char    name[DEBUG_WATCH_NAME_MAX];
+    float   fval;
+    int32_t ival;
+    uint8_t is_int;
+    uint8_t used;
+} Debug_Watch_Slot_t;
+
+static Debug_Watch_Slot_t s_watch[DEBUG_WATCH_MAX];
+static uint8_t            s_watch_count = 0u;
+static uint32_t           s_next_watch_ms = 0u;
+static char               s_kv_line[192];
+static uint8_t            s_kv_tx7[192] __attribute__((section(".AXI_SRAM"), aligned(32)));
 
 static uint32_t s_next_txt_ms = 0u;
 
@@ -663,6 +678,65 @@ static void Debug_Send_MotorPid(void)
 }
 #endif
 
+static void Debug_Watch_Tick(void)
+{
+    if (s_watch_count == 0u)
+    {
+        return;
+    }
+    const uint32_t now_ms = (uint32_t)Timestamp_Get_Ms();
+    if ((uint32_t)(now_ms - s_next_watch_ms) < DEBUG_WATCH_PERIOD_MS)
+    {
+        return;
+    }
+
+    int pos = snprintf(s_kv_line, sizeof(s_kv_line), "[KV]");
+    if (pos <= 0)
+    {
+        return;
+    }
+    for (uint8_t i = 0u; i < s_watch_count; i++)
+    {
+        if (!s_watch[i].used)
+        {
+            continue;
+        }
+        int rem = (int)sizeof(s_kv_line) - pos - 3;
+        if (rem <= 8)
+        {
+            break;
+        }
+        int n = 0;
+        if (s_watch[i].is_int)
+        {
+            n = snprintf(&s_kv_line[pos], (size_t)rem, "%s %s=%ld",
+                         (i == 0u) ? "" : ",", s_watch[i].name, (long)s_watch[i].ival);
+        }
+        else
+        {
+            /* 避免 newlib-nano 禁 %f 时打印空:用手动定点 3 位小数拼装 */
+            const float   v    = s_watch[i].fval;
+            const int32_t m1000 = (int32_t)(v * 1000.0f + ((v >= 0.0f) ? 0.5f : -0.5f));
+            const char   *sign  = (m1000 < 0) ? "-" : "";
+            const uint32_t abs_m = (uint32_t)((m1000 < 0) ? -m1000 : m1000);
+            n = snprintf(&s_kv_line[pos], (size_t)rem, "%s %s=%s%lu.%03lu",
+                         (i == 0u) ? "" : ",", s_watch[i].name, sign,
+                         (unsigned long)(abs_m / 1000u), (unsigned long)(abs_m % 1000u));
+        }
+        if ((n > 0) && (n < rem))
+        {
+            pos += n;
+        }
+    }
+    s_kv_line[pos++] = '\n';
+#if DEBUG_USE_UART7
+    if (Debug_Send_Raw(&huart7, s_kv_tx7, s_kv_line, (uint16_t)pos))
+    {
+        s_next_watch_ms = now_ms;
+    }
+#endif
+}
+
 void Debug_Task(void)
 {
     uint8_t *pl;
@@ -678,6 +752,9 @@ void Debug_Task(void)
 
     /* ⓪ 处理 0x5C 调试命令(ISR 只搬进环形缓冲,这里逐字节重组) */
     Debug_Process_Rx();
+
+    /* ⓪.5 若注册了自定义观测参数,在两帧二进制遥测间隙发送 [KV] 文本行(不阻塞) */
+    Debug_Watch_Tick();
 
 #if DEBUG_MOTOR_PID_ONLY
     /* 只发极简 PID 帧:其他外设遥测/文本全部停发 */
@@ -1031,4 +1108,55 @@ uint16_t Debug_Get_Frame_Size(void)
 #else
     return (uint16_t)DEBUG_FRAME_SIZE;
 #endif
+}
+
+static Debug_Watch_Slot_t *Debug_Watch_Find_Or_Alloc(const char *__name)
+{
+    if ((__name == NULL) || (__name[0] == '\0'))
+    {
+        return NULL;
+    }
+    for (uint8_t i = 0u; i < s_watch_count; i++)
+    {
+        if (s_watch[i].used && (strncmp(s_watch[i].name, __name, DEBUG_WATCH_NAME_MAX - 1u) == 0))
+        {
+            return &s_watch[i];
+        }
+    }
+    if (s_watch_count >= DEBUG_WATCH_MAX)
+    {
+        return NULL;
+    }
+    Debug_Watch_Slot_t *slot = &s_watch[s_watch_count++];
+    memset(slot, 0, sizeof(*slot));
+    strncpy(slot->name, __name, DEBUG_WATCH_NAME_MAX - 1u);
+    slot->name[DEBUG_WATCH_NAME_MAX - 1u] = '\0';
+    slot->used = 1u;
+    return slot;
+}
+
+void Debug_Watch_Set_Float(const char *__name, float __val)
+{
+    Debug_Watch_Slot_t *slot = Debug_Watch_Find_Or_Alloc(__name);
+    if (slot != NULL)
+    {
+        slot->is_int = 0u;
+        slot->fval   = __val;
+    }
+}
+
+void Debug_Watch_Set_Int(const char *__name, int32_t __val)
+{
+    Debug_Watch_Slot_t *slot = Debug_Watch_Find_Or_Alloc(__name);
+    if (slot != NULL)
+    {
+        slot->is_int = 1u;
+        slot->ival   = __val;
+    }
+}
+
+void Debug_Watch_Clear(void)
+{
+    memset(s_watch, 0, sizeof(s_watch));
+    s_watch_count = 0u;
 }
